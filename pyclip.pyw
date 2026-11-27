@@ -34,7 +34,9 @@ from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QPixmap, QPainter, QPen, QGuiApplication,
     QCursor, QIcon, QImage, QImageReader, QKeySequence, QTextCursor,
     QDesktopServices, QTextBlockFormat, QTextCharFormat, QTextFormat,
+    QTextDocument,
 )
+import difflib
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QLabel,
     QListWidget, QListWidgetItem, QStyledItemDelegate, QStyle, QMenu,
@@ -86,6 +88,9 @@ NOTE_ORDER_KEY = "notepad_order"        # slot ids, left to right along the stri
 NOTE_WIDTH_KEY = "notepad_width"        # how wide the pad was dragged
 NOTE_PINNED_KEY = "notepad_pinned"      # notepad-only, always-on-top mode
 DIR_OPEN_KEY = "directory_tab_open"
+COMPARE_NOTE_KEY = "notepad_compare"   # note shown in the clipboard pane (a sync id)
+DIFF_LINE_COLORS = ("#4a2a30", "#24452f")   # changed lines: clipboard pane, notepad
+DIFF_CHAR_COLORS = ("#8a3a44", "#2f7a48")   # the changed characters within them
 NOTE_STAMP_FORMAT = "%Y-%m-%d %H:%M"   # what F5 drops into the notepad
 NOTE_RICH_PREFIX = "<!--pyclip-rich-->"  # a stored note starting with this is HTML
 NOTE_BODY_PX = 12                        # the pad's body text; matches its stylesheet
@@ -405,13 +410,17 @@ class Database:
                 preview    TEXT,                   -- short label shown in the list
                 hash       TEXT UNIQUE,            -- de-duplication key
                 pinned     INTEGER DEFAULT 0,
+                in_history INTEGER NOT NULL DEFAULT 1,
                 reuse_added_at REAL,
                 created_at REAL
             )
             """
         )
-        if "reuse_added_at" not in {row[1] for row in self.conn.execute("PRAGMA table_info(clips)")}:
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(clips)")}
+        if "reuse_added_at" not in columns:
             self.conn.execute("ALTER TABLE clips ADD COLUMN reuse_added_at REAL")
+        if "in_history" not in columns:
+            self.conn.execute("ALTER TABLE clips ADD COLUMN in_history INTEGER NOT NULL DEFAULT 1")
         self.conn.execute("CREATE INDEX IF NOT EXISTS idx_created ON clips(created_at)")
         self.conn.execute(
             """
@@ -478,7 +487,7 @@ class Database:
         row = cur.execute("SELECT id FROM clips WHERE hash = ?", (h,)).fetchone()
         now = time.time()
         if row:
-            cur.execute("UPDATE clips SET created_at = ? WHERE id = ?", (now, row["id"]))
+            cur.execute("UPDATE clips SET in_history = 1, created_at = ? WHERE id = ?", (now, row["id"]))
             self.conn.commit()
             self.enforce_size_limit()
             return row["id"]
@@ -541,11 +550,13 @@ class Database:
 
     def set_reuse(self, clip_ids, enabled=True):
         """Save membership on the original clip, without duplicating its payload."""
+        if not enabled:
+            self._remove_from_list(clip_ids, reuse=True)
+            return
         with self.conn:
             self.conn.executemany(
-                "UPDATE clips SET reuse_added_at = COALESCE(reuse_added_at, ?) WHERE id = ?"
-                if enabled else "UPDATE clips SET reuse_added_at = ? WHERE id = ?",
-                ((time.time() if enabled else None, clip_id) for clip_id in clip_ids))
+                "UPDATE clips SET reuse_added_at = COALESCE(reuse_added_at, ?) WHERE id = ?",
+                ((time.time(), clip_id) for clip_id in clip_ids))
 
     def get_clips(self, search=None, limit=500, include_content=True, reuse_only=False):
         params = []
@@ -554,12 +565,11 @@ class Database:
             "length(CAST(COALESCE(text, '') AS BLOB)) AS text_bytes"
         )
         query = f"SELECT {columns} FROM clips"
-        filters = ["reuse_added_at IS NOT NULL"] if reuse_only else []
+        filters = ["reuse_added_at IS NOT NULL" if reuse_only else "in_history = 1"]
         if search:
             filters.append("(preview LIKE ? OR text LIKE ?)")
             params += [f"%{search}%", f"%{search}%"]
-        if filters:
-            query += " WHERE " + " AND ".join(filters)
+        query += " WHERE " + " AND ".join(filters)
         query += (" ORDER BY reuse_added_at, id" if reuse_only else
                   " ORDER BY pinned DESC, created_at DESC")
         if limit is not None:
@@ -612,13 +622,27 @@ class Database:
         """Manual cleanup removes all clips of at least LARGE_CLIP_BYTES."""
         return self._clean_storage(0, minimum_bytes=LARGE_CLIP_BYTES)
 
-    def delete(self, clip_id):
-        row = self.conn.execute(
-            "SELECT kind, data FROM clips WHERE id = ?", (clip_id,)
-        ).fetchone()
+    def _remove_from_list(self, clip_ids=None, *, reuse=False, keep_pinned=False):
+        """Drop list membership, then release payloads that neither list uses."""
+        if reuse:
+            update = "UPDATE clips SET reuse_added_at = NULL WHERE reuse_added_at IS NOT NULL"
+        else:
+            update = "UPDATE clips SET in_history = 0, pinned = 0 WHERE in_history = 1"
+            if keep_pinned:
+                update += " AND pinned = 0"
         with self.conn:
-            self.conn.execute("DELETE FROM clips WHERE id = ?", (clip_id,))
-        self._remove_asset(row)
+            if clip_ids is None:
+                self.conn.execute(update)
+            else:
+                self.conn.executemany(update + " AND id = ?", ((clip_id,) for clip_id in clip_ids))
+            unused = "WHERE in_history = 0 AND reuse_added_at IS NULL"
+            images = self.conn.execute(f"SELECT kind, data FROM clips {unused} AND kind = 'image'").fetchall()
+            self.conn.execute(f"DELETE FROM clips {unused}")
+        for row in images:
+            self._remove_asset(row)
+
+    def delete(self, clip_id, *other_ids):
+        self._remove_from_list((clip_id, *other_ids))
 
     def toggle_pin(self, clip_id):
         self.conn.execute(
@@ -628,12 +652,10 @@ class Database:
         self.conn.commit()
 
     def clear(self, keep_pinned=True):
-        where = " WHERE pinned = 0 AND reuse_added_at IS NULL" if keep_pinned else ""
-        rows = self.conn.execute("SELECT kind, data FROM clips" + where).fetchall()
-        with self.conn:
-            self.conn.execute("DELETE FROM clips" + where)
-        for row in rows:
-            self._remove_asset(row)
+        self._remove_from_list(keep_pinned=keep_pinned)
+
+    def clear_reuse(self):
+        self._remove_from_list(reuse=True)
 
     def enforce_limit(self, max_items=300):
         """Trim un-pinned history to ``max_items`` newest entries."""
@@ -1502,13 +1524,15 @@ def note_editor_style(colour):
 class NoteTab(QToolButton):
     """One tab above the notepad.
 
-    Click switches note, double-click renames, middle-click closes, and
+    Click switches note, Ctrl+click shows it in the clipboard pane (to compare
+    two notes side by side), double-click renames, middle-click closes, and
     dragging sideways reorders the strip - the tab is moved under the cursor
     as you go, so there is nothing to drop and nothing to undo if you stop.
     """
 
     rename_requested = Signal()
     close_requested = Signal()
+    compare_requested = Signal()
     drag_moved = Signal(QPoint)
     drag_finished = Signal()
 
@@ -1560,6 +1584,11 @@ class NoteTab(QToolButton):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.MiddleButton:
             self.close_requested.emit()
+            event.accept()
+            return
+        if (event.button() == Qt.MouseButton.LeftButton
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self.compare_requested.emit()  # Ctrl+click: show it in the clipboard pane
             event.accept()
             return
         if event.button() == Qt.MouseButton.LeftButton:
@@ -2602,6 +2631,8 @@ class HistoryWindow(QWidget):
         self._edge_grips = []
         self._dir_open = False
         self._reuse_open = False
+        self._compare_note = None  # sync id of the note shown in the clipboard pane
+        self._diff_marked = []     # editors currently carrying compare highlights
 
         self.setObjectName("root")
         self.setWindowTitle("PyClip")
@@ -2658,6 +2689,9 @@ class HistoryWindow(QWidget):
         self.search = QLineEdit()
         self.search.setPlaceholderText("Search clipboard…   (Esc to close)")
         self.search.textChanged.connect(self.reload)
+        # Typing a search means the clip list is wanted back.
+        self.search.textChanged.connect(
+            lambda text: text and self._compare_note and self._set_compare_note(None))
         self.search.installEventFilter(self)
         top.addWidget(self.search)
 
@@ -2683,7 +2717,11 @@ class HistoryWindow(QWidget):
         self.list.installEventFilter(self)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._context_menu)
-        history.addWidget(self.list)
+        self._history_stack = QStackedWidget()
+        self._history_stack.addWidget(self.list)
+        self._compare_panel = self._build_compare_view()
+        self._history_stack.addWidget(self._compare_panel)
+        history.addWidget(self._history_stack)
 
         storage = QHBoxLayout()
         self.storage_label = hint_label("")
@@ -2710,6 +2748,164 @@ class HistoryWindow(QWidget):
 
         self.notepad = self._build_notepad()
         columns.addWidget(self.notepad)
+
+    # ---- a note in the clipboard pane, to compare two notes -------------------
+
+    def _build_compare_view(self):
+        """A note shown in place of the clip list, beside the one in the pad.
+
+        The editor shares the tab's own document, so typing on either side
+        shows up on both and is saved with that note.
+        """
+        self._diff_timer = QTimer(self)
+        self._diff_timer.setSingleShot(True)
+        self._diff_timer.setInterval(250)
+        self._diff_timer.timeout.connect(self._update_diff)
+
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        header = QHBoxLayout()
+        header.setSpacing(6)
+        self._compare_title = QLabel()
+        self._compare_title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        header.addWidget(self._compare_title, 1)
+        self._diff_check = QCheckBox("Compare")
+        self._diff_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._diff_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._diff_check.setToolTip(
+            "Highlight the lines that differ from the note open in the notepad\n"
+            "(red here, green there; changed characters are brighter)")
+        self._diff_check.toggled.connect(self._update_diff)
+        header.addWidget(self._diff_check)
+        back = QToolButton()
+        back.setObjectName("dirAction")
+        back.setText("✕ Clipboard")
+        back.setToolTip("Hide this note and show the clipboard list again")
+        back.setCursor(Qt.CursorShape.PointingHandCursor)
+        back.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        back.clicked.connect(lambda: self._set_compare_note(None))
+        header.addWidget(back)
+        layout.addLayout(header)
+        self._compare_edit = NoteEdit()
+        self._compare_edit.setObjectName("notes")
+        self._compare_edit.setTabChangesFocus(True)
+        self._compare_edit.textChanged.connect(self._diff_timer.start)
+        layout.addWidget(self._compare_edit, 1)
+        self._diff_status = hint_label("")
+        layout.addWidget(self._diff_status)
+        # Owned by the panel, not the editor: an editor deletes its own document
+        # when handed another one, and this one is needed again afterwards.
+        self._compare_blank = QTextDocument(panel)
+        self._compare_edit.setDocument(self._compare_blank)
+        return panel
+
+    def _set_compare_note(self, note_id):
+        """Show note ``note_id`` in the clipboard pane, or the clip list for None."""
+        self._compare_note = note_id
+        self._remember(COMPARE_NOTE_KEY, note_id or "")
+        self._refresh_compare()
+        (self._compare_edit if self._compare_note else self.search).setFocus()
+
+    def _toggle_compare(self, index):
+        note_id = self._note_ids[index]
+        self._set_compare_note(None if note_id == self._compare_note else note_id)
+
+    def _refresh_compare(self):
+        """Keep the clipboard-pane note pointing at a live tab (or drop it)."""
+        if self._compare_note not in self._note_ids:
+            self._compare_note = None
+        if self._compare_note is None:
+            # Let go of the tab's document before that tab can be deleted.
+            if self._compare_edit.document() is not self._compare_blank:
+                self._compare_edit.setDocument(self._compare_blank)
+            self._history_stack.setCurrentWidget(self.list)
+            self._update_diff()
+            return
+        index = self._note_ids.index(self._compare_note)
+        doc = self._note_edits[index].document()
+        if self._compare_edit.document() is not doc:
+            self._compare_edit.setDocument(doc)
+        colour = self._note_colors[index]
+        caption = clean_note_title(self._note_titles[index], index)
+        self._compare_title.setText(
+            f"<span style='color:{colour}'>■</span>&nbsp; {caption}")
+        self._compare_title.setToolTip(caption)
+        self._compare_edit.setStyleSheet(note_editor_style(colour))
+        self._history_stack.setCurrentWidget(self._compare_panel)
+        self._update_diff()
+
+    def _clear_diff(self):
+        for edit in self._diff_marked:
+            try:
+                edit.setExtraSelections([])
+            except RuntimeError:  # its tab was closed meanwhile
+                pass
+        self._diff_marked = []
+
+    @staticmethod
+    def _diff_mark(doc, block_number, colour, start=None, end=None):
+        """A highlight over a whole line, or over characters ``start:end`` of it."""
+        block = doc.findBlockByNumber(block_number)
+        mark = QTextEdit.ExtraSelection()
+        mark.format.setBackground(QColor(colour))
+        mark.cursor = QTextCursor(block)
+        if start is None:
+            mark.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+        else:
+            mark.cursor.setPosition(block.position() + start)
+            mark.cursor.setPosition(block.position() + end, QTextCursor.MoveMode.KeepAnchor)
+        return mark
+
+    def _update_diff(self, *_):
+        """Highlight what differs between the clipboard-pane note and the pad's.
+
+        Uses extra selections, so the notes' own text and styles are untouched.
+        """
+        self._clear_diff()
+        left, right = self._compare_edit, self.notes
+        active = (self._diff_check.isChecked() and self._compare_note is not None
+                  and not (self._dir_open or self._reuse_open))
+        if not active:
+            self._diff_status.setText("")
+            return
+        if left.document() is right.document():
+            self._diff_status.setText("Same note on both sides - pick another tab in the notepad")
+            return
+        docs = (left.document(), right.document())
+        lines = [[doc.findBlockByNumber(n).text() for n in range(doc.blockCount())]
+                 for doc in docs]
+        marks = ([], [])
+        changed = 0
+        matcher = difflib.SequenceMatcher(None, lines[0], lines[1], autojunk=False)
+        for tag, a0, a1, b0, b1 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            changed += 1
+            spans = ((a0, a1), (b0, b1))
+            for side in (0, 1):
+                for n in range(*spans[side]):
+                    marks[side].append(self._diff_mark(docs[side], n, DIFF_LINE_COLORS[side]))
+            if tag != "replace":
+                continue
+            # Paired changed lines: also pick out the characters that differ.
+            for a, b in zip(range(a0, a1), range(b0, b1)):
+                chars = difflib.SequenceMatcher(None, lines[0][a], lines[1][b], autojunk=False)
+                for ctag, i0, i1, j0, j1 in chars.get_opcodes():
+                    if ctag == "equal":
+                        continue
+                    if i1 > i0:
+                        marks[0].append(self._diff_mark(docs[0], a, DIFF_CHAR_COLORS[0], i0, i1))
+                    if j1 > j0:
+                        marks[1].append(self._diff_mark(docs[1], b, DIFF_CHAR_COLORS[1], j0, j1))
+        left.setExtraSelections(marks[0])
+        right.setExtraSelections(marks[1])
+        self._diff_marked = [left, right]
+        title = clean_note_title(self._note_titles[self._active_note], self._active_note)
+        self._diff_status.setText(
+            f"Identical to “{title}”" if not changed else
+            f"{changed} difference{'s' if changed != 1 else ''} vs “{title}” · red here, green there")
 
     def _build_edge_grips(self):
         """Resize handles around the frameless window, inside its margins.
@@ -2949,13 +3145,13 @@ class HistoryWindow(QWidget):
     def _refresh_storage(self):
         entries = self.db.storage_entries()
         total = sum(entry["size_bytes"] for entry in entries)
-        self.storage_label.setText(f"History: {format_size(total)} / 500 MB")
-        details = (f"Saved clipboard content: {total:,} bytes\n"
+        self.storage_label.setText(f"Stored: {format_size(total)} / 500 MB")
+        details = (f"Clipboard history and Reuse: {total:,} bytes\n"
                    "Automatic cleanup removes the largest entries above 500 MB.\n"
                    "Counts text, saved PNG images and file references; excludes previews, "
                    "database overhead, notes and DIR locations.")
         if total > HISTORY_MAX_BYTES:
-            self.storage_label.setText(f"History: {format_size(total)} · saved items over limit")
+            self.storage_label.setText(f"Stored: {format_size(total)} · saved items over limit")
         details += "\nReuse items are kept during cleanup."
         self.storage_label.setToolTip(details)
         self.cleanup_button.setEnabled(any(
@@ -2987,7 +3183,16 @@ class HistoryWindow(QWidget):
         self.reuse_search.setClearButtonEnabled(True)
         self.reuse_search.textChanged.connect(self._reload_reuse)
         self.reuse_search.installEventFilter(self)
-        layout.addWidget(self.reuse_search)
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.reuse_search, 1)
+        self.clear_reuse_button = QToolButton()
+        self.clear_reuse_button.setObjectName("dirAction")
+        self.clear_reuse_button.setText("Clear Reuse…")
+        self.clear_reuse_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.clear_reuse_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_reuse_button.clicked.connect(self._clear_reuse)
+        search_row.addWidget(self.clear_reuse_button)
+        layout.addLayout(search_row)
         self.reuse_list = QListWidget()
         self.reuse_list.setItemDelegate(ClipDelegate(self.reuse_list))
         self.reuse_list.setUniformItemSizes(True)
@@ -3039,7 +3244,8 @@ class HistoryWindow(QWidget):
     def _reload_reuse(self, *_):
         selected = set(self._selected_ids(self.reuse_list))
         self.reuse_list.clear()
-        for clip in self.db.get_clips(self.reuse_search.text().strip(), limit=None,
+        search = self.reuse_search.text().strip()
+        for clip in self.db.get_clips(search, limit=None,
                                       include_content=False, reuse_only=True):
             self._add_clip_item(self.reuse_list, clip)
             if clip["id"] in selected:
@@ -3047,8 +3253,12 @@ class HistoryWindow(QWidget):
         if self.reuse_list.count() and not self.reuse_list.selectedItems():
             self.reuse_list.setCurrentRow(0)
         self.reuse_empty.setVisible(not self.reuse_list.count())
-        self.reuse_empty.setText("No matching Reuse items." if self.reuse_search.text().strip() else
+        self.reuse_empty.setText("No matching Reuse items." if search else
                                  "Right-click a clipboard item and choose Add to Reuse.")
+        has_items = bool(self.reuse_list.count())
+        if search and not has_items:
+            has_items = bool(self.db.get_clips(limit=1, reuse_only=True, include_content=False))
+        self.clear_reuse_button.setEnabled(has_items)
 
     def _set_clip_reuse(self, ids, enabled=True):
         self.db.set_reuse(ids, enabled)
@@ -3066,6 +3276,20 @@ class HistoryWindow(QWidget):
 
     def _remove_reuse(self, *_):
         self._set_clip_reuse(self._selected_ids(self.reuse_list), False)
+
+    def _clear_reuse(self):
+        self._menu_open = True
+        try:
+            answer = QMessageBox.question(
+                self, "Clear Reuse", "Remove all items from Reuse, including any hidden by the search?\n\n"
+                "Items still in clipboard history will stay there.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel)
+        finally:
+            self._menu_open = False
+        if answer == QMessageBox.StandardButton.Yes:
+            self.db.clear_reuse()
+            self.reload()
 
     def _reuse_menu(self, pos):
         item = self.reuse_list.itemAt(pos)
@@ -3394,6 +3618,8 @@ class HistoryWindow(QWidget):
             self._show_directories()
         elif dir_open in ("reuse", "fav"):
             self._show_reuse()
+        self._compare_note = self.db.get_setting(COMPARE_NOTE_KEY) or None
+        self._refresh_compare()
 
     def _create_note(self, slot, position=None):
         """Add one note - its stored text, tab and editor - to the strip.
@@ -3413,6 +3639,7 @@ class HistoryWindow(QWidget):
         tab.clicked.connect(lambda _checked=False, t=tab: self._switch_note(self._index_of(t)))
         tab.rename_requested.connect(lambda t=tab: self._start_rename(self._index_of(t)))
         tab.close_requested.connect(lambda t=tab: self._close_note(self._index_of(t)))
+        tab.compare_requested.connect(lambda t=tab: self._toggle_compare(self._index_of(t)))
         tab.customContextMenuRequested.connect(
             lambda pos, t=tab: self._note_tab_menu(self._index_of(t), pos))
         tab.drag_moved.connect(lambda where, t=tab: self._drag_note(t, where))
@@ -3425,6 +3652,7 @@ class HistoryWindow(QWidget):
         edit.load(text)
         edit.textChanged.connect(self._renumber_notes)
         edit.textChanged.connect(self._note_timer_start)
+        edit.textChanged.connect(self._diff_timer.start)
         edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         edit.customContextMenuRequested.connect(self._notes_menu)
 
@@ -3461,6 +3689,7 @@ class HistoryWindow(QWidget):
             tab.setStyleSheet(note_tab_style(self._note_colors[i], active))
         for i, edit in enumerate(self._note_edits):
             edit.setStyleSheet(note_editor_style(self._note_colors[i]))
+        self._refresh_compare()
         self._note_add.setEnabled(len(self._note_tabs) < NOTE_MAX_COUNT)
         dir_active = self._dir_open
         reuse_active = self._reuse_open
@@ -3623,6 +3852,10 @@ class HistoryWindow(QWidget):
         self._menu_open = True
         menu = QMenu(self)
         menu.addAction("Rename…", lambda: self._start_rename(index))
+        compare = menu.addAction("Show in clipboard pane  (Ctrl+click)",
+                                 lambda: self._toggle_compare(index))
+        compare.setCheckable(True)
+        compare.setChecked(self._note_ids[index] == self._compare_note)
         local_action = menu.addAction("Local only (this computer)")
         local_action.setCheckable(True)
         local_action.setChecked(self._note_local[index])
@@ -3872,15 +4105,17 @@ class HistoryWindow(QWidget):
         """Write the active note out; called on a typing pause, tab switch,
         hide, and quit."""
         self._note_timer.stop()
-        idx = self._active_note
-        slot = self._note_slots[idx]
-        text = self.notes.stored()
-        if text == self._saved_notes[idx]:
-            return True
-        if not self._remember(note_key(NOTE_TEXT_KEY, slot), text):
-            return False
-        self._saved_notes[idx] = text
-        return True
+        ok = True
+        # Every note, not just the active one: the clipboard pane can edit another.
+        for idx, edit in enumerate(self._note_edits):
+            text = edit.stored()
+            if text == self._saved_notes[idx]:
+                continue
+            if not self._remember(note_key(NOTE_TEXT_KEY, self._note_slots[idx]), text):
+                ok = False
+                continue
+            self._saved_notes[idx] = text
+        return ok
 
     # ---- notepad formatting ------------------------------------------------
 
@@ -4252,8 +4487,7 @@ class HistoryWindow(QWidget):
     def _delete_ids(self, ids):
         if not ids:
             return
-        for clip_id in ids:
-            self.db.delete(clip_id)
+        self.db.delete(*ids)
         self.reload()
         self.search.setFocus()
 
@@ -4686,7 +4920,7 @@ def main():
         if window.isVisible():
             window.reload()
 
-    menu.addAction("Clear history (keep pinned and Reuse)", clear_all)
+    menu.addAction("Clear history (keep pinned)", clear_all)
     menu.addAction("Clean large clipboard items (10 MB+)", window._clean_large_clips)
     menu.addSeparator()
 
