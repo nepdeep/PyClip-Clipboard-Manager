@@ -13,13 +13,17 @@ Press Ctrl+Shift+Alt+V (or click the tray icon) to open the history.
 import os
 import re
 import sys
+import html
 import time
 import json
 import sqlite3
+import shutil
 import hashlib
+import subprocess
 import logging
 import threading
 import tempfile
+import unicodedata
 import uuid
 import winreg
 import ctypes
@@ -29,20 +33,22 @@ from logging.handlers import RotatingFileHandler
 from PySide6.QtCore import (
     Qt, QObject, Signal, QByteArray, QBuffer, QIODevice, QSize, QRect, QEvent,
     QPoint, QTimer, QUrl, QMimeData, qInstallMessageHandler,
+    QPropertyAnimation, QAbstractAnimation, QEasingCurve, QRectF, QPointF,
 )
 from PySide6.QtGui import (
     QColor, QFont, QFontMetrics, QPixmap, QPainter, QPen, QGuiApplication,
     QCursor, QIcon, QImage, QImageReader, QKeySequence, QTextCursor,
     QDesktopServices, QTextBlockFormat, QTextCharFormat, QTextFormat,
-    QTextDocument,
+    QTextDocument, QTextLayout, QTextOption,
 )
 import difflib
 from PySide6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QLineEdit, QLabel,
-    QListWidget, QListWidgetItem, QStyledItemDelegate, QStyle, QMenu,
-    QAbstractItemView, QSystemTrayIcon, QMessageBox, QTextEdit, QToolButton,
+    QListWidget, QListWidgetItem, QStyledItemDelegate, QStyle, QMenu, QToolTip,
+    QAbstractItemView, QSystemTrayIcon, QMessageBox, QTextEdit, QPlainTextEdit, QToolButton,
     QSizePolicy, QStackedWidget, QScrollArea, QFrame, QCheckBox,
     QDialog, QDialogButtonBox, QComboBox, QPushButton, QFileDialog,
+    QAbstractButton, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
 )
 
 APP_VERSION = "1.1.0"
@@ -87,6 +93,7 @@ NOTE_TAB_KEY = "notepad_tab"            # which note was showing last (a slot id
 NOTE_ORDER_KEY = "notepad_order"        # slot ids, left to right along the strip
 NOTE_WIDTH_KEY = "notepad_width"        # how wide the pad was dragged
 NOTE_PINNED_KEY = "notepad_pinned"      # notepad-only, always-on-top mode
+STAY_ON_TOP_KEY = "stay_on_top"         # "1": the window stays up while other apps are used
 DIR_OPEN_KEY = "directory_tab_open"
 COMPARE_NOTE_KEY = "notepad_compare"   # note shown in the clipboard pane (a sync id)
 DIFF_LINE_COLORS = ("#4a2a30", "#24452f")   # changed lines: clipboard pane, notepad
@@ -114,6 +121,14 @@ NOTE_COLORS = (
     ("Purple", "#a274e8"),
     ("Slate", "#8a909c"),
 )
+
+TODO_ITEMS_KEY = "todo_items"   # the To do tab's list as JSON, top priority first
+TODO_SYNC_STATE_KEY = "todo_sync_state"
+TODO_COLOR = "#5fb85f"          # its tab accent and tick boxes
+TODO_TEXT_MAX = 500             # a to-do is a quick line, not a note
+TODO_MAX_LINES = 3              # a longer to-do shows this many lines, then "…"
+TODO_ANIM_MS = 150              # rows gliding out of a dragged row's way
+TODO_DONE_DELAY_MS = 260        # a ticked row shows its tick before sinking
 
 
 # =============================================================================
@@ -353,6 +368,12 @@ def clipboard_directories(kind, text, data, roots=None):
     return list(directories.values())
 
 
+def text_clip_metadata(text):
+    preview = " ".join(text.split())[:200]
+    digest = "txt:" + hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
+    return preview, digest
+
+
 class Database:
     """Clipboard, directory history and settings. Images are saved separately;
     text and file-lists are stored inline."""
@@ -557,6 +578,46 @@ class Database:
             self.conn.executemany(
                 "UPDATE clips SET reuse_added_at = COALESCE(reuse_added_at, ?) WHERE id = ?",
                 ((time.time(), clip_id) for clip_id in clip_ids))
+
+    def edit_reuse_text(self, clip_id, text):
+        """Return the edited Reuse item's id, keeping clipboard history intact."""
+        clip = self.get_one(clip_id)
+        if not clip or clip["kind"] != "text" or clip["reuse_added_at"] is None:
+            raise ValueError("This text is no longer in Reuse.")
+        if not text.strip():
+            raise ValueError("Enter some text before saving.")
+        if text == clip["text"]:
+            return clip_id
+
+        preview, digest = text_clip_metadata(text)
+        added = clip["reuse_added_at"]
+        with self.conn:
+            match = self.conn.execute(
+                "SELECT id, reuse_added_at FROM clips WHERE hash = ?", (digest,)
+            ).fetchone()
+            if match:
+                if match["reuse_added_at"] is not None:
+                    raise ValueError("That text is already in Reuse.")
+                new_id = match["id"]
+                self.conn.execute("UPDATE clips SET reuse_added_at = ? WHERE id = ?",
+                                  (added, new_id))
+            elif clip["in_history"]:
+                new_id = self.conn.execute(
+                    "INSERT INTO clips (kind, text, preview, hash, in_history, reuse_added_at, created_at) "
+                    "VALUES ('text', ?, ?, ?, 0, ?, ?)",
+                    (text, preview, digest, added, clip["created_at"])).lastrowid
+            else:
+                self.conn.execute("UPDATE clips SET text = ?, preview = ?, hash = ? WHERE id = ?",
+                                  (text, preview, digest, clip_id))
+                new_id = clip_id
+
+            if new_id != clip_id:
+                if clip["in_history"]:
+                    self.conn.execute("UPDATE clips SET reuse_added_at = NULL WHERE id = ?", (clip_id,))
+                else:
+                    self.conn.execute("DELETE FROM clips WHERE id = ?", (clip_id,))
+        self.enforce_size_limit()
+        return new_id
 
     def get_clips(self, search=None, limit=500, include_content=True, reuse_only=False):
         params = []
@@ -807,6 +868,16 @@ def get_foreground_window():
     return user32.GetForegroundWindow()
 
 
+def foreign_foreground_window():
+    """The foreground window if it belongs to another app, else 0."""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return 0
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return 0 if pid.value == os.getpid() else hwnd
+
+
 def force_foreground(hwnd):
     """Bring ``hwnd`` to the front, working around focus-stealing prevention."""
     if not hwnd:
@@ -965,6 +1036,13 @@ class ClipboardMonitor(QObject):
         """Ignore synchronous events caused by PyClip restoring an old clip."""
         self._internal_change = active
 
+    def copy_text(self, text):
+        self.set_internal(True)
+        try:
+            self.clipboard.setText(text)
+        finally:
+            self.set_internal(False)
+
     def _on_change(self):
         if self._internal_change:
             return
@@ -1039,8 +1117,7 @@ class ClipboardMonitor(QObject):
         text = mime.text()
         if not text or not text.strip():
             return False
-        h = "txt:" + hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
-        preview = " ".join(text.split())[:200]
+        preview, h = text_clip_metadata(text)
         self.db.add_clip("text", text, None, preview, h)
         return True
 
@@ -1112,6 +1189,20 @@ class ClipDelegate(QStyledItemDelegate):
              "directory": "#2a8c80"}
     LETTER = {"text": "T", "files": "F", "image": "I", "directory": "D"}
 
+    def thumbnail_rect(self, row_rect):
+        top = row_rect.top() + (row_rect.height() - self.THUMB) // 2
+        return QRect(row_rect.left() + self.PAD, top, self.THUMB, self.THUMB)
+
+    @staticmethod
+    def image_rect(thumb_rect, pixmap):
+        size = pixmap.size().scaled(thumb_rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        size = size.expandedTo(QSize(1, 1))
+        return QRect(
+            thumb_rect.left() + (thumb_rect.width() - size.width()) // 2,
+            thumb_rect.top() + (thumb_rect.height() - size.height()) // 2,
+            size.width(), size.height(),
+        )
+
     def sizeHint(self, option, index):
         return QSize(option.rect.width(), self.ROW_H)
 
@@ -1130,18 +1221,10 @@ class ClipDelegate(QStyledItemDelegate):
         pm = index.data(Qt.ItemDataRole.UserRole + 1)
         kind = data.get("kind", "text")
 
-        ty = rect.top() + (rect.height() - self.THUMB) // 2
-        thumb_rect = QRect(rect.left() + self.PAD, ty, self.THUMB, self.THUMB)
+        thumb_rect = self.thumbnail_rect(rect)
 
         if isinstance(pm, QPixmap) and not pm.isNull():
-            scaled = pm.scaled(
-                self.THUMB, self.THUMB,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            dx = thumb_rect.left() + (self.THUMB - scaled.width()) // 2
-            dy = thumb_rect.top() + (self.THUMB - scaled.height()) // 2
-            painter.drawPixmap(dx, dy, scaled)
+            painter.drawPixmap(self.image_rect(thumb_rect, pm), pm)
         else:
             painter.setBrush(QColor(self.BADGE.get(kind, "#3f6fd1")))
             painter.setPen(Qt.PenStyle.NoPen)
@@ -1182,6 +1265,115 @@ class ClipDelegate(QStyledItemDelegate):
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, meta,
         )
         painter.restore()
+
+
+class ClipList(QListWidget):
+    """Show an image preview only while the pointer is over its thumbnail."""
+
+    PREVIEW_SIZE = 420
+    PREVIEW_PADDING = 4
+    PREVIEW_BORDER = 1
+
+    def __init__(self):
+        super().__init__()
+        self._preview_index = None
+        self._preview = QLabel(
+            self, Qt.WindowType.ToolTip | Qt.WindowType.WindowTransparentForInput
+            | Qt.WindowType.WindowDoesNotAcceptFocus,
+        )
+        self._preview.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._preview.setStyleSheet(
+            f"background:#1b1f27; border:{self.PREVIEW_BORDER}px solid #3a414f;"
+            f" padding:{self.PREVIEW_PADDING}px;"
+        )
+        self.setItemDelegate(ClipDelegate(self))
+        self.setMouseTracking(True)
+        self.model().modelAboutToBeReset.connect(self._hide_preview)
+        self.model().rowsAboutToBeRemoved.connect(self._hide_preview)
+
+    def viewportEvent(self, event):
+        kind = event.type()
+        if kind == QEvent.Type.MouseMove and event.buttons() == Qt.MouseButton.NoButton:
+            self._hover_image(event.position().toPoint())
+        elif kind in (QEvent.Type.Leave, QEvent.Type.Hide, QEvent.Type.Resize,
+                      QEvent.Type.MouseButtonPress, QEvent.Type.Wheel):
+            self._hide_preview()
+        elif kind == QEvent.Type.ToolTip and self._preview.isVisible():
+            return True
+        return super().viewportEvent(event)
+
+    def scrollContentsBy(self, dx, dy):
+        self._hide_preview()
+        super().scrollContentsBy(dx, dy)
+
+    def _hide_preview(self, *_):
+        if self._preview_index is not None:
+            self._preview_index = None
+            self._preview.hide()
+            self._preview.clear()
+
+    def _hover_image(self, pos):
+        index = self.indexAt(pos)
+        pixmap = index.data(Qt.ItemDataRole.UserRole + 1)
+        if isinstance(pixmap, QPixmap) and not pixmap.isNull():
+            delegate = self.itemDelegate()
+            thumb = delegate.thumbnail_rect(self.visualRect(index))
+            image_rect = delegate.image_rect(thumb, pixmap)
+            if image_rect.contains(pos):
+                if index != self._preview_index:
+                    self._hide_preview()
+                    self._preview_index = index
+                    data = index.data(Qt.ItemDataRole.UserRole)
+                    anchor = QRect(self.viewport().mapToGlobal(image_rect.topLeft()),
+                                   image_rect.size())
+                    self._show_preview(data["image_path"], anchor)
+                return
+        self._hide_preview()
+
+    def _show_preview(self, path, anchor):
+        screen = QGuiApplication.screenAt(anchor.center()) or self.screen()
+        bounds = screen.availableGeometry()
+        gap = 8
+        right = bounds.right() - anchor.right() - gap
+        left = anchor.left() - bounds.left() - gap
+        below = bounds.bottom() - anchor.bottom() - gap
+        above = anchor.top() - bounds.top() - gap
+        frame = 2 * (self.PREVIEW_PADDING + self.PREVIEW_BORDER)
+        space = max(right, left, below, above)
+        limit = min(self.PREVIEW_SIZE, space - frame,
+                    bounds.width() - frame, bounds.height() - frame)
+        if limit <= 0:
+            return
+
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if not size.isValid():
+            return
+        if max(size.width(), size.height()) > limit:
+            scaled = size.scaled(limit, limit, Qt.AspectRatioMode.KeepAspectRatio)
+            reader.setScaledSize(scaled.expandedTo(QSize(1, 1)))
+        image = reader.read()
+        if image.isNull():
+            return
+
+        QToolTip.hideText()
+        self._preview.setPixmap(QPixmap.fromImage(image))
+        self._preview.resize(self._preview.sizeHint())
+        width, height = self._preview.width(), self._preview.height()
+        x, y = anchor.left(), anchor.top()
+        if width <= right:
+            x = anchor.right() + gap + 1
+        elif width <= left:
+            x -= width + gap
+        elif height <= below:
+            y = anchor.bottom() + gap + 1
+        else:
+            y -= height + gap
+        x = max(bounds.left(), min(x, bounds.right() - width + 1))
+        y = max(bounds.top(), min(y, bounds.bottom() - height + 1))
+        self._preview.move(x, y)
+        self._preview.show()
 
 
 # =============================================================================
@@ -1497,16 +1689,19 @@ def swatch(colour, size=12):
 
 
 def note_tab_style(colour, active):
-    """One tab's stylesheet: its colour underlines it, brighter when open."""
-    underline = colour if active else mix(colour, "#1b1f27", 0.45)
+    """Keep each tab's colour visible and give the open tab a stronger tint."""
+    base = "#1b1f27"
+    bar = mix(colour, "#e8eaed", 0.60 if active else 0.80)
+    background = mix(colour, base, 0.26 if active else 0.10)
+    hover = mix(colour, base, 0.32 if active else 0.17)
+    outline = mix(bar, base, 0.48) if active else "transparent"
     return (
-        "QToolButton#noteTab { border:none; padding:4px 2px 5px 2px;"
-        "  border-top-left-radius:6px; border-top-right-radius:6px;"
-        f"  font-size:11px; border-bottom:2px solid {underline};"
-        f"  background:{'#2a2f3a' if active else 'transparent'};"
-        f"  color:{'#e8eaed' if active else '#7d838f'};"
+        f"QToolButton#noteTab {{ border:1px solid {outline}; border-radius:5px;"
+        f"  padding:4px 2px 3px; border-bottom:3px solid {bar};"
+        f"  background:{background}; font-size:11px;"
+        f"  color:{'#f4f6fa' if active else '#c5cbd6'};"
         f"  font-weight:{'600' if active else '400'}; }}"
-        "QToolButton#noteTab:hover { background:#232834; color:#e8eaed; }"
+        f"QToolButton#noteTab:hover {{ background:{hover}; color:#f4f6fa; }}"
     )
 
 
@@ -1660,12 +1855,25 @@ class NoteTabStrip(QScrollArea):
 class WindowDragHandle(QLabel):
     """A dedicated move handle, so dragging never steals text or tab gestures."""
 
+    TEXT = "⠿⠿  Drag to move"
+    GRIP = "⠿⠿"
+
     def __init__(self, parent=None):
-        super().__init__("⠿  Drag to move", parent)
+        super().__init__(self.TEXT, parent)
         self.setObjectName("windowDrag")
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setToolTip("Drag to move the window in any mode")
+        # It gives way first when the top bar is crowded, down to its grip dots,
+        # so the bar's buttons never hold the window wider than its sections.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(36)
         self._offset = None
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        room = self.contentsRect().width() - 4
+        self.setText(self.TEXT if self.fontMetrics().horizontalAdvance(self.TEXT) <= room
+                     else self.GRIP)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -1815,10 +2023,11 @@ class NoteTitleEdit(QLineEdit):
     committed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, text, parent):
-        super().__init__(text, parent)
+    def __init__(self, text, parent, *, max_length=NOTE_TITLE_MAX):
+        super().__init__(parent)
         self.setObjectName("noteRename")
-        self.setMaxLength(NOTE_TITLE_MAX)
+        self.setMaxLength(max_length)
+        self.setText(text)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._done = False
         self.returnPressed.connect(self.commit)
@@ -1844,6 +2053,776 @@ class NoteTitleEdit(QLineEdit):
         self.commit()
 
 
+# =============================================================================
+#  The To do tab
+# =============================================================================
+
+def clean_todo_text(raw):
+    """A to-do is one quick line: whitespace collapsed, length capped."""
+    return " ".join(str(raw).split())[:TODO_TEXT_MAX].rstrip()
+
+
+def clean_todos(raw):
+    """Stored to-dos as ``[{id, text, done}]``, top first; bad entries are dropped."""
+    try:
+        items = json.loads(raw) if raw else []
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(items, list):
+        return []
+    cleaned, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        text = clean_todo_text(item["text"])
+        if not text:
+            continue
+        todo_id = item.get("id")
+        if (not isinstance(todo_id, str) or not re.fullmatch(r"[0-9a-f]{32}", todo_id)
+                or todo_id in seen):
+            todo_id = uuid.uuid4().hex
+        seen.add(todo_id)
+        cleaned.append({"id": todo_id, "text": text, "done": item.get("done") is True})
+    return cleaned
+
+
+def open_todo_end(rows):
+    """Where the open to-dos end: just after the last one still to do."""
+    return max((i + 1 for i, row in enumerate(rows) if not row.item["done"]), default=0)
+
+
+class TodoCheck(QAbstractButton):
+    """A round tick box: an empty ring that fills with a tick once done."""
+
+    SIZE = 18
+
+    def __init__(self, colour, parent=None):
+        super().__init__(parent)
+        self._colour = QColor(colour)
+        self.setCheckable(True)
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)  # repaint on enter/leave
+
+    def sizeHint(self):
+        return QSize(self.SIZE, self.SIZE)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        ring = QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
+        if self.isChecked():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self._colour)
+            painter.drawEllipse(ring)
+            tick = QPen(QColor("#1b1f27"), 2.0)
+            tick.setCapStyle(Qt.PenCapStyle.RoundCap)
+            w, h = self.width(), self.height()
+            painter.setPen(tick)
+            painter.drawLine(QPointF(w * 0.30, h * 0.52), QPointF(w * 0.44, h * 0.66))
+            painter.drawLine(QPointF(w * 0.44, h * 0.66), QPointF(w * 0.71, h * 0.36))
+        else:
+            hover = self.underMouse()
+            painter.setPen(QPen(self._colour if hover else QColor("#6f7682"), 1.5))
+            fill = QColor(self._colour)
+            fill.setAlpha(40)
+            painter.setBrush(fill if hover else Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(ring)
+
+
+class ClampedLabel(QLabel):
+    """Word-wrapped plain text cut off after ``max_lines`` lines, the last
+    one ending in "…". Once cut, the full text shows as the tooltip.
+
+    Set the text with ``set_full_text``; QLabel's own text stays empty so its
+    size hints never see the long version.
+    """
+
+    def __init__(self, max_lines, parent=None):
+        super().__init__(parent)
+        self.max_lines = max(1, max_lines)
+        self.full_text = ""
+        self.setWordWrap(True)  # keeps QLabel from dropping height-for-width
+        policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+
+    def set_full_text(self, text):
+        self.full_text = text
+        self._refresh_tip()
+        self.updateGeometry()
+        self.update()
+
+    def _lines(self, width):
+        """The lines shown at ``width``, and whether any text had to be cut."""
+        width = max(width, 1)
+        layout = QTextLayout(self.full_text, self.font())
+        option = QTextOption()
+        option.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        layout.setTextOption(option)
+        spans = []
+        layout.beginLayout()
+        while True:
+            line = layout.createLine()
+            if not line.isValid():
+                break
+            line.setLineWidth(width)
+            spans.append((line.textStart(), line.textLength()))
+        layout.endLayout()
+        text = self.full_text
+        if len(spans) <= self.max_lines:
+            return [text[start:start + length].rstrip() for start, length in spans], False
+        shown = [text[start:start + length].rstrip()
+                 for start, length in spans[:self.max_lines - 1]]
+        rest = text[spans[self.max_lines - 1][0]:]
+        shown.append(QFontMetrics(self.font()).elidedText(
+            rest, Qt.TextElideMode.ElideRight, width))
+        return shown, True
+
+    def _refresh_tip(self):
+        cut = self._lines(self.contentsRect().width())[1] if self.width() > 1 else False
+        # Rich text, so a long to-do wraps in the tooltip instead of one wide line.
+        self.setToolTip(f"<qt>{html.escape(self.full_text)}</qt>" if cut else "")
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        margins = self.contentsMargins()
+        lines = len(self._lines(width - margins.left() - margins.right())[0]) or 1
+        return lines * QFontMetrics(self.font()).lineSpacing() + margins.top() + margins.bottom()
+
+    def sizeHint(self):
+        return QSize(120, self.heightForWidth(120))
+
+    def minimumSizeHint(self):
+        margins = self.contentsMargins()
+        return QSize(0, QFontMetrics(self.font()).lineSpacing() + margins.top() + margins.bottom())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._refresh_tip()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.FontChange:  # e.g. the stylesheet's size lands
+            self._refresh_tip()
+            self.updateGeometry()
+
+    def paintEvent(self, event):
+        rect = self.contentsRect()
+        line_height = QFontMetrics(self.font()).lineSpacing()
+        painter = QPainter(self)
+        painter.setFont(self.font())  # carries the stylesheet's size and strike-through
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        top = rect.top()
+        for line in self._lines(rect.width())[0]:
+            painter.drawText(QRect(rect.left(), top, rect.width(), line_height),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+                             | Qt.TextFlag.TextSingleLine, line)
+            top += line_height
+
+
+class TodoRow(QFrame):
+    """One to-do: a grip, a tick box, the text, and a delete button on hover.
+
+    Press anywhere except the tick box or delete button and drag to move it;
+    double-click edits the text.
+    """
+
+    toggled = Signal(bool)
+    delete_requested = Signal()
+    edit_requested = Signal()
+    drag_started = Signal(QPoint)  # global cursor positions
+    drag_moved = Signal(QPoint)
+    drag_finished = Signal()
+
+    def __init__(self, item, parent=None):
+        super().__init__(parent)
+        self.setObjectName("todoRow")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._press = None
+        self._dragging = False
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        # Everything visible sits on one body, so a drag can fade it out and
+        # leave the row behind as an empty slot. Hiding it instead would drop
+        # the mouse grab that the drag runs on.
+        self.body = QWidget()
+        self.body.setObjectName("todoBody")
+        outer.addWidget(self.body)
+        layout = QHBoxLayout(self.body)
+        layout.setContentsMargins(4, 6, 6, 6)
+        layout.setSpacing(7)
+
+        self.grip = QLabel("⠿")
+        self.grip.setObjectName("todoGrip")
+        self.grip.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.grip.setToolTip("Drag to reorder")
+        self.check = TodoCheck(TODO_COLOR)
+        self.check.clicked.connect(lambda: self.toggled.emit(self.check.isChecked()))
+        self.label = ClampedLabel(TODO_MAX_LINES)
+        self.label.setObjectName("todoText")
+        self.delete = QToolButton()
+        self.delete.setObjectName("todoDelete")
+        self.delete.setText("✕")
+        self.delete.setToolTip("Delete")
+        self.delete.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.delete.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        policy = self.delete.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)  # the text doesn't reflow on hover
+        self.delete.setSizePolicy(policy)
+        self.delete.hide()
+        self.delete.clicked.connect(self.delete_requested)
+
+        layout.addWidget(self.grip, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(self.check, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(self.label, 1)
+        layout.addWidget(self.delete, 0, Qt.AlignmentFlag.AlignTop)
+        self.set_item(item)
+
+    def set_item(self, item):
+        self.item = item
+        self.label.set_full_text(item["text"])
+        self.check.setChecked(item["done"])
+        self.check.setToolTip("Mark not done" if item["done"] else "Mark done")
+        self._restyle(self, "done", item["done"])
+        self._restyle(self.label, "done", item["done"])
+
+    def set_slot(self, on):
+        """While dragged, the row stays put as an empty dashed slot."""
+        if on:
+            fade = QGraphicsOpacityEffect(self.body)
+            fade.setOpacity(0.0)
+            self.body.setGraphicsEffect(fade)
+        else:
+            self.body.setGraphicsEffect(None)
+        self._restyle(self, "slot", on)
+
+    @staticmethod
+    def _restyle(widget, name, value):
+        widget.setProperty(name, bool(value))
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+        widget.update()
+
+    def enterEvent(self, event):
+        self.delete.show()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.delete.hide()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press = event.globalPosition().toPoint()
+            self._dragging = False
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._press is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            here = event.globalPosition().toPoint()
+            if not self._dragging and (
+                    (here - self._press).manhattanLength() >= QApplication.startDragDistance()):
+                self._dragging = True
+                self.drag_started.emit(self._press)
+            if self._dragging:
+                self.drag_moved.emit(here)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self._press is not None:
+            dragged = self._dragging
+            self._press, self._dragging = None, False
+            if dragged:
+                self.drag_finished.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.edit_requested.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
+class TodoList(QWidget):
+    """The To do rows, laid out by hand so they can glide.
+
+    Dragging a row lifts a see-through copy of it - the ghost - that follows
+    the cursor, while the row itself stays behind as a dashed slot showing
+    where it will land; the rows it passes glide out of its way. Near the top
+    or bottom edge the list scrolls on its own.
+    """
+
+    reordered = Signal()
+
+    GAP = 4
+    SCROLL_EDGE = 28  # px from the viewport edge where dragging scrolls
+
+    def __init__(self, scroll, parent=None):
+        super().__init__(parent)
+        self.setObjectName("todoList")
+        self._scroll = scroll
+        self.rows = []
+        self.empty_text = ""
+        self._slots = {}     # row -> where the last layout put it
+        self._heights = {}
+        self._placed = set()  # rows laid out at least once (new ones don't glide in)
+        self._anims = {}
+        self._width = -1
+        self._drag = None
+        self._grab_dy = 0
+        self._cursor = None
+        self._start_order = []
+        self._settle = None
+
+        self._ghost = QLabel(self)
+        self._ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        shadow = QGraphicsDropShadowEffect(self._ghost)
+        shadow.setBlurRadius(20)
+        shadow.setOffset(0, 5)
+        shadow.setColor(QColor(0, 0, 0, 170))
+        self._ghost.setGraphicsEffect(shadow)
+        self._ghost.hide()
+
+        self._scroller = QTimer(self)
+        self._scroller.setInterval(16)
+        self._scroller.timeout.connect(self._auto_scroll)
+
+    # ---- layout ------------------------------------------------------------
+
+    def _row_height(self, row, width):
+        # Only the height at *this* width: the size hint is for some other width.
+        height = row.heightForWidth(width) if row.hasHeightForWidth() else -1
+        return max(height if height > 0 else row.sizeHint().height(), 30)
+
+    def _rects(self, order):
+        rects, y = {}, 0
+        for row in order:
+            height = self._heights.get(row, 30)
+            rects[row] = QRect(0, y, self._width, height)
+            y += height + self.GAP
+        return rects
+
+    def relayout(self, animate=False):
+        """Put every row in its slot - gliding there if ``animate``."""
+        self._width = max(self.width(), 1)
+        self._heights = {row: self._row_height(row, self._width) for row in self.rows}
+        self._slots = self._rects(self.rows)
+        for row, rect in self._slots.items():
+            running = self._anims.pop(row, None)
+            if running is not None:
+                running.stop()
+            if animate and row in self._placed and row.pos() != rect.topLeft():
+                row.resize(rect.size())
+                glide = QPropertyAnimation(row, b"pos", self)
+                glide.setDuration(TODO_ANIM_MS)
+                glide.setEasingCurve(QEasingCurve.Type.OutCubic)
+                glide.setEndValue(rect.topLeft())
+                glide.finished.connect(
+                    lambda r=row, g=glide: self._anims.get(r) is g and self._anims.pop(r))
+                self._anims[row] = glide
+                glide.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+            else:
+                row.setGeometry(rect)
+            self._placed.add(row)
+        bottom = max((rect.bottom() + 1 for rect in self._slots.values()), default=0)
+        self.setMinimumHeight(bottom)
+        self.update()
+
+    def forget(self, row):
+        """Drop a row that is being deleted."""
+        running = self._anims.pop(row, None)
+        if running is not None:
+            running.stop()
+        self._placed.discard(row)
+        if row in self.rows:
+            self.rows.remove(row)
+
+    def slot_of(self, row):
+        return self._slots.get(row, row.geometry())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.width() != self._width:
+            self.relayout()  # wrapped text changes height with the width
+
+    def paintEvent(self, event):
+        if self.rows or not self.empty_text:
+            return
+        painter = QPainter(self)
+        painter.setPen(QColor("#6f7682"))
+        painter.drawText(self.rect().adjusted(12, 28, -12, 0),
+                         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
+                         | Qt.TextFlag.TextWordWrap, self.empty_text)
+
+    # ---- dragging ------------------------------------------------------------
+
+    def _ghost_pixmap(self, row):
+        shot = row.grab()
+        ghost = QPixmap(shot.size())
+        ghost.setDevicePixelRatio(shot.devicePixelRatio())
+        ghost.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(ghost)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setOpacity(0.95)  # see-through, without rows behind muddling its text
+        painter.drawPixmap(0, 0, shot)
+        painter.setOpacity(1.0)
+        painter.setPen(QPen(QColor(TODO_COLOR), 1.2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(QRectF(0.6, 0.6, row.width() - 1.2, row.height() - 1.2), 7, 7)
+        painter.end()
+        return ghost
+
+    def begin_drag(self, row, global_pos):
+        if row not in self.rows:
+            return
+        self._finish_settle()
+        self._drag = row
+        self._start_order = list(self.rows)
+        self._grab_dy = self.mapFromGlobal(global_pos).y() - row.y()
+        row.delete.hide()  # the ghost is a clean copy of the row
+        self._ghost.setPixmap(self._ghost_pixmap(row))
+        self._ghost.resize(row.size())
+        self._ghost.move(row.pos())
+        self._ghost.show()
+        self._ghost.raise_()
+        row.set_slot(True)
+        QApplication.setOverrideCursor(Qt.CursorShape.ClosedHandCursor)
+        self._scroller.start()
+        self.drag_to(global_pos)
+
+    def drag_to(self, global_pos):
+        row = self._drag
+        if row is None:
+            return
+        self._cursor = global_pos
+        height = self._ghost.height()
+        top = self.mapFromGlobal(global_pos).y() - self._grab_dy
+        top = max(0, min(top, self.height() - height))
+        self._ghost.move(0, top)
+        bottom = top + height
+
+        # Step past a neighbour once the ghost's leading edge crosses its middle.
+        order = list(self.rows)
+        index = order.index(row)
+        for _ in range(len(order) * 2):
+            rects = self._rects(order)
+            if index + 1 < len(order) and bottom > rects[order[index + 1]].center().y():
+                order[index], order[index + 1] = order[index + 1], order[index]
+                index += 1
+            elif index > 0 and top < rects[order[index - 1]].center().y():
+                order[index], order[index - 1] = order[index - 1], order[index]
+                index -= 1
+            else:
+                break
+        if order != self.rows:
+            self.rows[:] = order
+            self.relayout(animate=True)
+
+    def end_drag(self):
+        row = self._drag
+        if row is None:
+            return
+        self._drag = None
+        self._scroller.stop()
+        QApplication.restoreOverrideCursor()
+        # The ghost settles into the slot, then the row takes its place again.
+        settle = QPropertyAnimation(self._ghost, b"pos", self)
+        settle.setDuration(TODO_ANIM_MS)
+        settle.setEasingCurve(QEasingCurve.Type.OutCubic)
+        settle.setEndValue(self.slot_of(row).topLeft())
+        settle.finished.connect(lambda r=row, s=settle: self._settled(r, s))
+        self._settle = (settle, row)
+        settle.start(QAbstractAnimation.DeletionPolicy.DeleteWhenStopped)
+        if self.rows != self._start_order:
+            self.reordered.emit()
+
+    def _settled(self, row, settle):
+        if self._settle is None or self._settle[0] is not settle:
+            return
+        self._settle = None
+        self._ghost.hide()
+        if row in self.rows:
+            row.set_slot(False)
+            row.delete.setVisible(row.underMouse())
+
+    def _finish_settle(self):
+        if self._settle is not None:
+            settle, row = self._settle
+            settle.stop()
+            self._settled(row, settle)
+
+    def _auto_scroll(self):
+        if self._drag is None or self._cursor is None:
+            return
+        view = self._scroll.viewport()
+        y = view.mapFromGlobal(self._cursor).y()
+        step = 0
+        if y < self.SCROLL_EDGE:
+            step = -min(14, max(2, (self.SCROLL_EDGE - y) // 2))
+        elif y > view.height() - self.SCROLL_EDGE:
+            step = min(14, max(2, (y - view.height() + self.SCROLL_EDGE) // 2))
+        if step:
+            bar = self._scroll.verticalScrollBar()
+            before = bar.value()
+            bar.setValue(before + step)
+            if bar.value() != before:
+                self.drag_to(self._cursor)
+
+    def hideEvent(self, event):
+        # The window can be hidden mid-drag (the hotkey); never strand the cursor.
+        if self._drag is not None:
+            self.end_drag()
+        self._finish_settle()
+        super().hideEvent(event)
+
+
+class TodoPanel(QWidget):
+    """The To do tab: a quick list, top priority first, reordered by dragging.
+
+    Enter adds below the open to-dos (Ctrl+Enter on top), ticking one sinks it
+    below the rest, double-click edits, and right-click has the rest.
+    """
+
+    changed = Signal()  # anything added, edited, ticked, moved or removed
+    copy_requested = Signal(str)
+
+    def __init__(self, items=(), parent=None):
+        super().__init__(parent)
+        self._editor = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+
+        self.input = QLineEdit()
+        self.input.setObjectName("todoInput")
+        self.input.setPlaceholderText("Add a to-do…   (Enter)")
+        self.input.setMaxLength(TODO_TEXT_MAX)
+        self.input.setToolTip("Enter adds it below the open to-dos\nCtrl+Enter adds it on top")
+        self.input.returnPressed.connect(self._add_from_input)
+        layout.addWidget(self.input)
+
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("todoScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list = TodoList(self.scroll)
+        self.list.empty_text = "Nothing to do yet.\nType above and press Enter."
+        self.list.reordered.connect(self._changed)
+        self.scroll.setWidget(self.list)
+        layout.addWidget(self.scroll, 1)
+
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, 0, 0, 0)
+        self.summary = hint_label("")
+        footer.addWidget(self.summary, 1)
+        self.clear_done = QToolButton()
+        self.clear_done.setObjectName("dirAction")
+        self.clear_done.setText("Clear done")
+        self.clear_done.setToolTip("Remove every ticked to-do")
+        self.clear_done.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_done.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.clear_done.clicked.connect(self.clear_completed)
+        footer.addWidget(self.clear_done)
+        layout.addLayout(footer)
+
+        for item in items:
+            self.list.rows.append(self._make_row(dict(item)))
+        self.list.relayout()
+        self._refresh_summary()
+
+    # ---- the data ------------------------------------------------------------
+
+    def items(self):
+        return [dict(row.item) for row in self.list.rows]
+
+    def apply_items(self, items):
+        """Refresh the shared list without emitting a local edit."""
+        existing = {row.item["id"]: row for row in self.list.rows}
+        rows = []
+        for item in items:
+            row = existing.pop(item["id"], None)
+            if row is None:
+                row = self._make_row(item)
+            elif row.item != item:
+                row.set_item(item)
+            rows.append(row)
+        for row in existing.values():
+            self.list.forget(row)
+            row.hide()
+            row.deleteLater()
+        self.list.rows[:] = rows
+        self.list.relayout()
+        self._refresh_summary()
+
+    def open_count(self):
+        return sum(1 for row in self.list.rows if not row.item["done"])
+
+    def _changed(self):
+        self._refresh_summary()
+        self.changed.emit()
+
+    def _refresh_summary(self):
+        open_count = self.open_count()
+        done = len(self.list.rows) - open_count
+        if not self.list.rows:
+            text = ""
+        elif not open_count:
+            text = f"All done ✓  ·  {done} ticked"
+        else:
+            text = f"{open_count} to do" + (f"  ·  {done} done" if done else "")
+        self.summary.setText(text)
+        self.clear_done.setEnabled(bool(done))
+
+    # ---- rows ----------------------------------------------------------------
+
+    def _make_row(self, item):
+        row = TodoRow(item, self.list)
+        row.toggled.connect(lambda done, r=row: self.set_done(r, done))
+        row.delete_requested.connect(lambda r=row: self.remove(r))
+        row.edit_requested.connect(lambda r=row: self.edit(r))
+        row.customContextMenuRequested.connect(lambda pos, r=row: self._menu(r, pos))
+        row.drag_started.connect(lambda at, r=row: self.list.begin_drag(r, at))
+        row.drag_moved.connect(self.list.drag_to)
+        row.drag_finished.connect(self.list.end_drag)
+        row.show()
+        return row
+
+    def _add_from_input(self):
+        top = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier)
+        if self.add(self.input.text(), top=top) is not None:
+            self.input.clear()
+
+    def add(self, text, top=False):
+        """Add a to-do below the open ones, or above everything with ``top``."""
+        text = clean_todo_text(text)
+        if not text:
+            return None
+        row = self._make_row({"id": uuid.uuid4().hex, "text": text, "done": False})
+        self.list.rows.insert(0 if top else open_todo_end(self.list.rows), row)
+        self.list.relayout(animate=True)
+        QTimer.singleShot(0, lambda r=row: r in self.list.rows
+                          and self.scroll.ensureWidgetVisible(r, 0, 6))
+        self._changed()
+        return row
+
+    def set_done(self, row, done):
+        """Tick or untick; the row then sinks below (or rises above) the open ones."""
+        if row not in self.list.rows:
+            return
+        row.item["done"] = bool(done)
+        row.set_item(row.item)
+        self._changed()
+        QTimer.singleShot(TODO_DONE_DELAY_MS, lambda r=row: self._sort_in(r))
+
+    def _sort_in(self, row):
+        if row not in self.list.rows or self.list._drag is not None:
+            return
+        rows = self.list.rows
+        before = list(rows)
+        rows.remove(row)
+        rows.insert(open_todo_end(rows), row)
+        if rows != before:
+            self.list.relayout(animate=True)
+            self._changed()
+
+    def move_to(self, row, index):
+        if row not in self.list.rows:
+            return
+        self.list.rows.remove(row)
+        self.list.rows.insert(max(0, min(index, len(self.list.rows))), row)
+        self.list.relayout(animate=True)
+        self._changed()
+
+    def remove(self, row):
+        if row not in self.list.rows:
+            return
+        if self._editor is not None:
+            self._editor.cancelled.emit()
+        self.list.forget(row)
+        row.hide()
+        row.deleteLater()
+        self.list.relayout(animate=True)
+        self._changed()
+
+    def clear_completed(self):
+        done = [row for row in self.list.rows if row.item["done"]]
+        for row in done:
+            self.list.forget(row)
+            row.hide()
+            row.deleteLater()
+        if done:
+            self.list.relayout(animate=True)
+            self._changed()
+
+    def edit(self, row):
+        """Edit a to-do in place: Enter or clicking away saves, Esc cancels."""
+        if self._editor is not None or row not in self.list.rows:
+            return
+        editor = NoteTitleEdit(row.item["text"], self.list, max_length=TODO_TEXT_MAX)
+        editor.setObjectName("todoEdit")
+        editor.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        slot = self.list.slot_of(row)
+        left = row.label.mapTo(self.list, QPoint(0, 0)).x() - 5
+        editor.setGeometry(left, slot.top() + 2, slot.right() - left - 2, slot.height() - 4)
+        editor.committed.connect(lambda text, r=row, e=editor: self._finish_edit(r, e, text))
+        editor.cancelled.connect(lambda r=row, e=editor: self._finish_edit(r, e, None))
+        self._editor = editor
+        editor.show()
+        editor.raise_()
+        editor.selectAll()
+        editor.setFocus()
+
+    def _finish_edit(self, row, editor, text):
+        if self._editor is not editor:
+            return
+        self._editor = None
+        had_focus = editor.hasFocus()
+        editor._done = True  # a later focus-out must not commit a second time
+        editor.hide()
+        editor.deleteLater()
+        if had_focus:
+            self.input.setFocus()
+        text = clean_todo_text(text) if text is not None else ""
+        if text and row in self.list.rows and text != row.item["text"]:
+            row.item["text"] = text
+            row.set_item(row.item)
+            self.list.relayout(animate=True)  # a longer text can wrap onto a new line
+            self._changed()
+
+    def _menu(self, row, pos):
+        if row not in self.list.rows:
+            return
+        last = len(self.list.rows) - 1
+        menu = QMenu(self)
+        menu.addAction("Edit", lambda: self.edit(row))
+        menu.addAction("Copy to clipboard", lambda: self.copy_requested.emit(row.item["text"]))
+        menu.addAction("Mark not done" if row.item["done"] else "Mark done",
+                       lambda: self.set_done(row, not row.item["done"]))
+        menu.addSeparator()
+        menu.addAction("Move to top", lambda: self.move_to(row, 0)).setEnabled(
+            self.list.rows.index(row) > 0)
+        menu.addAction("Move to bottom", lambda: self.move_to(row, last)).setEnabled(
+            self.list.rows.index(row) < last)
+        menu.addSeparator()
+        menu.addAction("Delete", lambda: self.remove(row))
+        menu.exec(row.mapToGlobal(pos))
+
+
 class NoteSyncJournal:
     """Immutable, content-addressed note revisions. No clocks or shared writes.
 
@@ -1855,12 +2834,15 @@ class NoteSyncJournal:
     MAX_FILE_BYTES = 8 * 1024 * 1024
     MAX_TOTAL_BYTES = 128 * 1024 * 1024
     MAX_EVENTS = 25000
+    REVISION_DIRECTORY = "revisions"
+    WITHDRAWAL_DIRECTORY = "local-only"
 
     class Result(dict):
         def __init__(self, events, withdrawn=()):
             super().__init__(events)
             self.withdrawn = set(withdrawn)
             self.completed_moves = {}
+            self.todo_events = None
 
     @staticmethod
     def write_atomic(path, raw, cancelled):
@@ -1881,8 +2863,10 @@ class NoteSyncJournal:
     @classmethod
     def withdrawals(cls, folder):
         """Permanent, content-free records prevent stale PCs re-uploading private notes."""
-        directory = os.path.join(folder, NOTE_SYNC_FOLDER, "local-only")
         withdrawn = set()
+        if cls.WITHDRAWAL_DIRECTORY is None:
+            return withdrawn
+        directory = os.path.join(folder, NOTE_SYNC_FOLDER, cls.WITHDRAWAL_DIRECTORY)
         if not os.path.isdir(directory):
             return withdrawn
         with os.scandir(directory) as entries:
@@ -1915,24 +2899,27 @@ class NoteSyncJournal:
         return event
 
     @classmethod
+    def valid_data(cls, _identity, data):
+        return (isinstance(data, dict) and set(data) == {"text", "title", "color", "position"}
+                and all(isinstance(data[k], str) for k in ("text", "title", "color"))
+                and HEX_COLOR.fullmatch(data["color"])
+                and type(data["position"]) is int and 0 <= data["position"] < 1000
+                and len(data["title"]) <= NOTE_TITLE_MAX)
+
+    @classmethod
     def validate(cls, event):
         if not isinstance(event, dict) or set(event) != {"schema", "id", "note", "parents", "data"}:
-            raise ValueError("Unrecognized note revision; the original files were kept.")
+            raise ValueError("Unrecognized revision; the original files were kept.")
         if event["schema"] != 1 or not re.fullmatch(r"[0-9a-f]{32}", str(event["note"])):
-            raise ValueError("Unsupported note revision.")
+            raise ValueError("Unsupported revision.")
         parents = event["parents"]
         if (not isinstance(parents, list) or len(parents) > cls.MAX_EVENTS
                 or any(not isinstance(p, str) or not re.fullmatch(r"[0-9a-f]{64}", p) for p in parents)
                 or len(parents) != len(set(parents))):
             raise ValueError("Invalid note revision history.")
         data = event["data"]
-        if data is not None:
-            if (not isinstance(data, dict) or set(data) != {"text", "title", "color", "position"}
-                    or not all(isinstance(data.get(k), str) for k in ("text", "title", "color"))
-                    or not HEX_COLOR.fullmatch(data["color"])
-                    or type(data["position"]) is not int or not 0 <= data["position"] < 1000
-                    or len(data["title"]) > NOTE_TITLE_MAX):
-                raise ValueError("Invalid note content; the original files were kept.")
+        if data is not None and not cls.valid_data(event["note"], data):
+            raise ValueError("Invalid revision content; the original files were kept.")
         if cls.revision(event["note"], parents, data) != event:
             raise ValueError("A note revision is damaged; the original files were kept.")
         return event
@@ -1945,7 +2932,7 @@ class NoteSyncJournal:
                 raise ValueError("Invalid revision identifier.")
             for parent in event["parents"]:
                 if parent not in events:
-                    raise ValueError("Waiting for the desktop app to download the rest of the notes.")
+                    raise ValueError("Waiting for the desktop app to download the rest of the sync history.")
                 if events[parent]["note"] != event["note"]:
                     raise ValueError("Invalid note ancestry.")
                 superseded.add(parent)
@@ -1996,7 +2983,7 @@ class NoteSyncJournal:
         """Runs only on a worker thread. Atomic files; never share the SQLite DB."""
         if not os.path.isdir(folder):
             raise OSError("The selected folder is unavailable. Reconnect the drive or choose another folder.")
-        destination = os.path.join(folder, NOTE_SYNC_FOLDER, "revisions")
+        destination = os.path.join(folder, NOTE_SYNC_FOLDER, cls.REVISION_DIRECTORY)
         os.makedirs(destination, exist_ok=True)
         requested = set(withdraw)
         if any(not isinstance(note, str) or not re.fullmatch(r"[0-9a-f]{32}", note) for note in requested):
@@ -2074,7 +3061,7 @@ class NoteSyncJournal:
                 with open(archived, "rb") as source:
                     if source.read(cls.MAX_FILE_BYTES + 1) != raw:
                         raise OSError("The local revision archive could not be verified; shared files were kept.")
-            directory = os.path.join(folder, NOTE_SYNC_FOLDER, "local-only")
+            directory = os.path.join(folder, NOTE_SYNC_FOLDER, cls.WITHDRAWAL_DIRECTORY)
             os.makedirs(directory, exist_ok=True)
             for note in sorted(requested - withdrawn):
                 record = {"schema": 1, "note": note, "action": "local-only"}
@@ -2112,23 +3099,104 @@ class NoteSyncJournal:
                 return None
             if len(raw) > cls.MAX_FILE_BYTES:
                 raise ValueError("A note is too large to sync; it is still saved locally.")
-            marker = os.path.join(folder, NOTE_SYNC_FOLDER, "local-only", events[key]["note"] + ".json")
-            if os.path.exists(marker):
+            if cls.WITHDRAWAL_DIRECTORY and os.path.exists(os.path.join(
+                    folder, NOTE_SYNC_FOLDER, cls.WITHDRAWAL_DIRECTORY, events[key]["note"] + ".json")):
                 # Retry with the new record rather than publishing an obsolete snapshot.
                 raise OSError("A tab changed to local-only on another PC; retrying.")
-            fd, temporary = tempfile.mkstemp(prefix=".pyclip-", suffix=".tmp", dir=destination)
-            try:
-                with os.fdopen(fd, "wb") as target:
-                    target.write(raw)
-                    target.flush()
-                    os.fsync(target.fileno())
-                if cancelled.is_set():
-                    return None
-                os.replace(temporary, os.path.join(destination, key + ".json"))
-            finally:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
+            if not cls.write_atomic(os.path.join(destination, key + ".json"), raw, cancelled):
+                return None
         return cls.Result(events, withdrawn)
+
+
+class TodoSyncJournal(NoteSyncJournal):
+    """One revision history per normalized task text, with durable deletions."""
+
+    REVISION_DIRECTORY = "todo-revisions"
+    WITHDRAWAL_DIRECTORY = None
+
+    @staticmethod
+    def identity(text):
+        key = unicodedata.normalize("NFC", text).casefold()
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+
+    @classmethod
+    def valid_data(cls, identity, data):
+        return (isinstance(data, dict) and set(data) == {"text", "done", "position"}
+                and isinstance(data["text"], str) and bool(data["text"])
+                and data["text"] == clean_todo_text(data["text"])
+                and cls.identity(data["text"]) == identity
+                and type(data["done"]) is bool
+                and type(data["position"]) is int and 0 <= data["position"] < cls.MAX_EVENTS)
+
+    @classmethod
+    def snapshot(cls, items):
+        current = {}
+        for item in items:
+            text = clean_todo_text(item["text"])
+            data = current.setdefault(cls.identity(text),
+                                      {"text": text, "done": False, "position": len(current)})
+            data["done"] |= item["done"]
+        return current
+
+    @classmethod
+    def record_changes(cls, events, baseline, current):
+        if current == baseline:
+            return events
+        updated = dict(events)
+        heads = cls.heads(events)
+        order_changed = any(data["position"] != baseline.get(key, {}).get("position")
+                            for key, data in current.items())
+        for key in current.keys() | baseline.keys():
+            parents = heads.get(key, [])
+            previous = events[parents[0]]["data"] if parents else None
+            data = current.get(key)
+            if data is not None and previous is not None and not order_changed:
+                # Imported rows can share a rank. A checkbox edit alone must not move a row.
+                data = {**data, "position": previous["position"]}
+            if data != previous:
+                revision = cls.revision(key, parents, data)
+                cls.validate(revision)
+                updated[revision["id"]] = revision
+        return updated
+
+    @staticmethod
+    def _common_base(events, heads):
+        common = None
+        for head in heads:
+            ancestors, stack = set(), list(events[head]["parents"])
+            while stack:
+                parent = stack.pop()
+                if parent not in ancestors:
+                    ancestors.add(parent)
+                    stack.extend(events[parent]["parents"])
+            common = ancestors if common is None else common & ancestors
+            if not common:
+                return {}
+        superseded = {parent for key in common for parent in events[key]["parents"]}
+        return events[min(common - superseded)]["data"] or {}
+
+    @classmethod
+    def reconcile(cls, original):
+        events, items = dict(original), []
+        for key, heads in cls.heads(events).items():
+            versions = [events[head]["data"] for head in heads]
+            data = versions[0]
+            if len(heads) > 1:
+                # A deletion wins over a stale copy. An explicit re-add can descend
+                # from the deletion and becomes the new head.
+                data = None
+                if all(version is not None for version in versions):
+                    base = cls._common_base(events, heads)
+                    data = {}
+                    for field, choose in (("text", next), ("done", any), ("position", min)):
+                        changes = [version[field] for version in versions if version[field] != base.get(field)]
+                        data[field] = choose(iter(changes)) if changes else base[field]
+                revision = cls.revision(key, heads, data)
+                events[revision["id"]] = revision
+            if data is not None:
+                items.append((data["position"], key, data))
+        return events, [{"id": key, "text": data["text"], "done": data["done"]}
+                        for _, key, data in sorted(items)]
 
 
 class NoteSyncController(QObject):
@@ -2139,6 +3207,7 @@ class NoteSyncController(QObject):
         super().__init__(window)
         self.window, self.db = window, window.db
         self.events, self.baseline, self.config = {}, {}, {"provider": "local", "folder": ""}
+        self.todo_events, self.todo_baseline = {}, {}
         self.excluded = self.window._local_note_ids()
         self.withdrawn = set()
         self.pending_moves = {}
@@ -2147,6 +3216,7 @@ class NoteSyncController(QObject):
         self.generation = 0
         self.cancelled = threading.Event()
         self.cache = {}
+        self.todo_cache = {}
         self.pending = None
         self.stopped = False
         self.load_error = False
@@ -2187,6 +3257,14 @@ class NoteSyncController(QObject):
                 if data is None:
                     raise ValueError("Invalid local note snapshot.")
                 NoteSyncJournal.validate(NoteSyncJournal.revision(note, [], data))
+            todos = json.loads(self.db.get_setting(TODO_SYNC_STATE_KEY, "{}"))
+            self.todo_events, self.todo_baseline = todos.get("events", {}), todos.get("baseline", {})
+            for event in self.todo_events.values():
+                TodoSyncJournal.validate(event)
+            TodoSyncJournal.heads(self.todo_events)
+            if not isinstance(self.todo_baseline, dict) or any(
+                    not TodoSyncJournal.valid_data(key, data) for key, data in self.todo_baseline.items()):
+                raise ValueError("Invalid local to-do snapshot.")
             # Apply the new move semantics to tabs already marked local in older versions.
             if self.config["folder"] and self.window._local_note_ids():
                 self.pending_moves.setdefault(self.config["folder"], set()).update(self.window._local_note_ids())
@@ -2222,10 +3300,24 @@ class NoteSyncController(QObject):
         self.status = text
         self.status_changed.emit(text)
 
+    def _save_todo_state(self, events, baseline, items):
+        with self.db.conn:
+            self.db.conn.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)", (
+                (TODO_ITEMS_KEY, json.dumps(items, ensure_ascii=False)),
+                (TODO_SYNC_STATE_KEY, json.dumps({"events": events, "baseline": baseline}, ensure_ascii=False)),
+            ))
+        self.todo_events, self.todo_baseline = events, baseline
+
     def capture(self):
         """Capture on the GUI thread; the worker never touches widgets or SQLite."""
         if self.load_error:
             return
+        if self.enabled or self.todo_events:
+            items = self.window.todo_panel.items()
+            todos = TodoSyncJournal.snapshot(items)
+            if todos != self.todo_baseline:
+                events = TodoSyncJournal.record_changes(self.todo_events, self.todo_baseline, todos)
+                self._save_todo_state(events, todos, items)
         current = self.window._note_snapshot(synced_only=True)
         if not self.initialized:
             self.baseline = {}
@@ -2328,7 +3420,7 @@ class NoteSyncController(QObject):
         moves = {path: set(notes) for path, notes in self.pending_moves.items()}
         if folder and self.window._local_note_ids():
             moves.setdefault(folder, set()).update(self.window._local_note_ids())
-        # A different folder starts with just the current notes, not old/deleted history.
+        # A different folder starts with the current shareable notes and tasks.
         different = (provider != "local" and os.path.normcase(folder) != os.path.normcase(self.config.get("folder", "")))
         if different and not self.load_error:
             current = self.window._note_snapshot(synced_only=True)
@@ -2337,6 +3429,9 @@ class NoteSyncController(QObject):
                 event = NoteSyncJournal.revision(note, [], data)
                 events[event["id"]] = event
             state = json.dumps({"events": events, "baseline": current}, ensure_ascii=False)
+            todo_baseline = TodoSyncJournal.snapshot(self.window.todo_panel.items())
+            todo_events = TodoSyncJournal.record_changes({}, {}, todo_baseline)
+            todo_state = json.dumps({"events": todo_events, "baseline": todo_baseline}, ensure_ascii=False)
         else:
             state = None
         with self.db.conn:
@@ -2347,14 +3442,18 @@ class NoteSyncController(QObject):
             if state is not None:
                 self.db.conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)",
                                      (NOTE_SYNC_STATE_KEY, state))
+                self.db.conn.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                                     (TODO_SYNC_STATE_KEY, todo_state))
         if state is not None:
             self.events, self.baseline, self.initialized = events, current, True
+            self.todo_events, self.todo_baseline = todo_events, todo_baseline
         self.cancelled.set()
         self.cancelled = threading.Event()
         self.generation += 1
         self.config = config
         self.pending_moves = moves
         self.cache = {}
+        self.todo_cache = {}
         self.pending = None
         self.timer.stop()
         self.debounce.stop()
@@ -2381,6 +3480,7 @@ class NoteSyncController(QObject):
         self.busy = True
         generation, cancelled = self.generation, self.cancelled
         folder, events, cache = self.config["folder"], self.outgoing_events(), self.cache
+        todo_events, todo_cache = self.todo_events, self.todo_cache
         moves = {path: set(notes) for path, notes in self.pending_moves.items()}
         enabled, excluded, withdrawn = self.enabled, set(self.excluded), set(self.withdrawn)
         self.set_status("Moving shared revisions to local storage…" if moves else "Updating sync folder…")
@@ -2400,6 +3500,8 @@ class NoteSyncController(QObject):
                     result = (NoteSyncJournal.exchange(folder, events, cancelled, cache, withdraw=excluded)
                               if enabled else NoteSyncJournal.Result({}, withdrawn))
                     if result is not None:
+                        if enabled:
+                            result.todo_events = TodoSyncJournal.exchange(folder, todo_events, cancelled, todo_cache)
                         result.completed_moves = completed
                         result.withdrawn.update(removed)
             except (OSError, ValueError, TypeError, RecursionError) as exc:
@@ -2451,8 +3553,11 @@ class NoteSyncController(QObject):
         if self.pending is None or self.stopped:
             return
         # Wait for a typing pause / rename dialog rather than replacing an editor mid-edit.
+        panel = self.window.todo_panel
         if (self.window._note_timer.isActive() or self.window._menu_open
                 or isinstance(QApplication.focusWidget(), NoteTitleEdit)
+                or panel._editor is not None or panel.list._drag is not None
+                or QApplication.activePopupWidget() is not None
                 or QApplication.activeModalWidget() is not None
                 or QApplication.mouseButtons() != Qt.MouseButton.NoButton):
             self.apply_timer.start()
@@ -2477,6 +3582,16 @@ class NoteSyncController(QObject):
             self.events = events
             unpublished = any(key not in self.pending and event["note"] not in self.excluded
                               for key, event in events.items())
+            incoming = getattr(self.pending, "todo_events", None)
+            if incoming is not None:
+                todo_events, items = TodoSyncJournal.reconcile({**incoming, **self.todo_events})
+                items_changed = items != panel.items()
+                if items_changed or todo_events != self.todo_events:
+                    self._save_todo_state(todo_events, TodoSyncJournal.snapshot(items), items)
+                if items_changed:
+                    panel.apply_items(items)
+                    self.window._refresh_todo_tab()
+                unpublished |= any(key not in incoming for key in todo_events)
             self.pending = None
             if unpublished:
                 self.set_status("Saved locally · updating recent changes")
@@ -2518,7 +3633,7 @@ class NoteSyncDialog(QDialog):
                 selection-background-color:#33405a; }
         """)
         box = QVBoxLayout(self)
-        intro = QLabel("Notes always save on this PC first. Choose an optional synced folder to share them across your PCs.")
+        intro = QLabel("Notes and to-dos always save on this PC first. Choose an optional synced folder to share them across your PCs.")
         intro.setWordWrap(True)
         box.addWidget(intro)
         self.provider = QComboBox()
@@ -2541,7 +3656,7 @@ class NoteSyncDialog(QDialog):
         row.addWidget(self.folder, 1)
         row.addWidget(self.browse)
         box.addLayout(row)
-        details = QLabel("PyClip creates a ‘PyClip Notes’ subfolder. Select the same folder on each PC and keep it available offline. Only notes, titles, colours and tab order are shared. Conflicting edits are kept as separate copies.")
+        details = QLabel("PyClip creates a ‘PyClip Notes’ subfolder. Select the same folder on each PC and keep it available offline. Conflicting note edits are kept as separate copies. To-do lists are merged and duplicate items are combined.")
         details.setWordWrap(True)
         box.addWidget(details)
         self.status = QLabel(controller.status)
@@ -2568,8 +3683,8 @@ class NoteSyncDialog(QDialog):
         self.browse.setEnabled(provider != "local")
         self.setup.setVisible(provider in ("google", "dropbox"))
         self.help.setText({
-            "local": "Notes stay on this PC. Ordinary syncing stops; explicit per-tab Local only moves still remove their shared copies.",
-            "google": "Sign in to Google Drive for desktop, then choose a folder from that account. This syncs PyClip notes, not Google Keep.",
+            "local": "Syncing pauses on this PC. Explicit per-tab Local only moves still remove their shared copies.",
+            "google": "Sign in to Google Drive for desktop, then choose a folder from that account for PyClip notes and to-dos.",
             "dropbox": "Sign in to the Dropbox desktop app, then choose a folder from that account.",
             "folder": "Choose a folder managed by your sync app or a shared drive.",
         }[provider])
@@ -2580,7 +3695,7 @@ class NoteSyncDialog(QDialog):
         QDesktopServices.openUrl(QUrl(url))
 
     def choose_folder(self):
-        selected = QFileDialog.getExistingDirectory(self, "Choose your synced notes folder", self.folder.text())
+        selected = QFileDialog.getExistingDirectory(self, "Choose your PyClip sync folder", self.folder.text())
         if selected:
             self.folder.setText(selected)
 
@@ -2620,10 +3735,18 @@ class HistoryWindow(QWidget):
         super().__init__()
         self.db = db
         self.prev_hwnd = 0
+        # The window can stay up when it loses focus ("On top"), so the paste
+        # target is whichever other app was used last, not the one open when
+        # it appeared.
+        self._target_timer = QTimer(self)
+        self._target_timer.setInterval(300)
+        self._target_timer.timeout.connect(self._visible_tick)
         self._menu_open = False
         self._ignore_deactivate = False
+        self._was_active = False      # had focus since it was shown (see _visible_tick)
         self._notes_open = False
         self._notepad_pinned = False  # notepad-only, always-on-top mode
+        self._stay_on_top = False     # "On top": stay up while other apps are used
         self._notepad_width = NOTEPAD_WIDTH
         self._edge_origin = None      # window geometry when an edge was grabbed
         self._edge_resizes_notes = None
@@ -2631,6 +3754,7 @@ class HistoryWindow(QWidget):
         self._edge_grips = []
         self._dir_open = False
         self._reuse_open = False
+        self._todo_open = False
         self._compare_note = None  # sync id of the note shown in the clipboard pane
         self._diff_marked = []     # editors currently carrying compare highlights
 
@@ -2657,9 +3781,8 @@ class HistoryWindow(QWidget):
         row_height = self.search.sizeHint().height()
         self._tabs_row.setFixedHeight(row_height)
         self._note_add.setFixedHeight(row_height)
-        self._dir_tab.setFixedHeight(row_height)
-        self._reuse_tab.setFixedHeight(row_height)
         self._restore_notepad()
+        self._set_stay_on_top(self.db.get_setting(STAY_ON_TOP_KEY, "0") == "1", remember=False)
         self.note_sync = NoteSyncController(self)
         self.note_sync.status_changed.connect(self._sync_status_changed)
         self._sync_status_changed(self.note_sync.status)
@@ -2670,7 +3793,20 @@ class HistoryWindow(QWidget):
         layout.setSpacing(6)
 
         self._drag_handle = WindowDragHandle()
-        layout.addWidget(self._drag_handle)
+        # The window's view buttons sit at the right end of the drag bar; the
+        # DIR/Reuse/Notes-only ones are added once the notepad has built them.
+        self._top_bar = QHBoxLayout()
+        self._top_bar.setContentsMargins(0, 0, 0, 0)
+        self._top_bar.setSpacing(4)
+        self._top_bar.addWidget(self._drag_handle, 1)
+        layout.addLayout(self._top_bar)
+
+        # Unticked, the window is a popup: clicking anywhere else closes it.
+        self._on_top_check = QCheckBox("On top")
+        self._on_top_check.setObjectName("onTopCheck")
+        self._on_top_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._on_top_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._on_top_check.toggled.connect(self._set_stay_on_top)
 
         columns = QHBoxLayout()
         columns.setSpacing(self.COLUMN_GAP)
@@ -2696,20 +3832,26 @@ class HistoryWindow(QWidget):
         top.addWidget(self.search)
 
         self.notes_toggle = QToolButton()
-        self.notes_toggle.setObjectName("notesToggle")
+        self.notes_toggle.setObjectName("barButton")
         self.notes_toggle.setToolButtonStyle(
             Qt.ToolButtonStyle.ToolButtonTextOnly
         )
         self.notes_toggle.setCheckable(True)
-        self.notes_toggle.setToolTip("Notepad  (Ctrl+N)")
+        self.notes_toggle.setText("Clips only")
+        self.notes_toggle.setToolTip("Show only the clipboard list, without the notepad  (Ctrl+N)")
         self.notes_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.notes_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.notes_toggle.clicked.connect(self._toggle_notepad)
-        top.addWidget(self.notes_toggle)
 
-        self.list = QListWidget()
-        self.list.setItemDelegate(ClipDelegate(self.list))
-        self.list.setMouseTracking(True)
+        self._all_button = QToolButton()
+        self._all_button.setObjectName("barButton")
+        self._all_button.setText("All")
+        self._all_button.setToolTip("Show everything: the clipboard list and the notes")
+        self._all_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._all_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._all_button.clicked.connect(self._show_all)
+
+        self.list = ClipList()
         self.list.setUniformItemSizes(True)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -2748,6 +3890,11 @@ class HistoryWindow(QWidget):
 
         self.notepad = self._build_notepad()
         columns.addWidget(self.notepad)
+
+        self._top_bar.addSpacing(4)
+        for button in (self._on_top_check, self._todo_tab, self._all_button,
+                       self.notes_toggle, self._pin_check, self._reuse_tab, self._dir_tab):
+            self._top_bar.addWidget(button)
 
     # ---- a note in the clipboard pane, to compare two notes -------------------
 
@@ -2866,7 +4013,7 @@ class HistoryWindow(QWidget):
         self._clear_diff()
         left, right = self._compare_edit, self.notes
         active = (self._diff_check.isChecked() and self._compare_note is not None
-                  and not (self._dir_open or self._reuse_open))
+                  and not self._side_panel_open())
         if not active:
             self._diff_status.setText("")
             return
@@ -2971,7 +4118,7 @@ class HistoryWindow(QWidget):
         self._tabs_row.cycle_requested.connect(self._cycle_note)
         tabs_layout = QHBoxLayout(self._tabs_row.strip)
         tabs_layout.setContentsMargins(0, 0, 0, 0)
-        tabs_layout.setSpacing(2)
+        tabs_layout.setSpacing(4)
 
         self._note_add = QToolButton()
         self._note_add.setObjectName("noteAdd")
@@ -2988,8 +4135,9 @@ class HistoryWindow(QWidget):
         self._dir_tab.setFixedWidth(40)
         self._dir_tab.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._dir_tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._dir_tab.setToolTip("Search previously copied folder locations")
-        self._dir_tab.clicked.connect(self._show_directories)
+        self._dir_tab.setToolTip(
+            "Search previously copied folder locations\n(click again to go back to notes)")
+        self._dir_tab.clicked.connect(lambda: self._toggle_side_panel("dir"))
 
         self._reuse_tab = QToolButton()
         self._reuse_tab.setObjectName("noteTab")
@@ -2998,11 +4146,26 @@ class HistoryWindow(QWidget):
         self._reuse_tab.setFixedWidth(55)
         self._reuse_tab.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._reuse_tab.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._reuse_tab.setToolTip("Favourite clipboard items (right-click an item and choose Add to Reuse)")
-        self._reuse_tab.clicked.connect(self._show_reuse)
+        self._reuse_tab.setToolTip(
+            "Favourite clipboard items (right-click an item and choose Add to Reuse)\n"
+            "(click again to go back to notes)")
+        self._reuse_tab.clicked.connect(lambda: self._toggle_side_panel("reuse"))
 
-        self._pin_check = QCheckBox()
-        self._pin_check.setObjectName("pinNotepad")
+        self._todo_tab = QToolButton()
+        self._todo_tab.setObjectName("noteTab")
+        self._todo_tab.setText("To do")
+        self._todo_tab.setCheckable(True)
+        self._todo_tab.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._todo_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._todo_tab.setToolTip(
+            "Quick to-do list, top priority first - drag to reorder\n"
+            "(click again to go back to notes)")
+        self._todo_tab.clicked.connect(lambda: self._toggle_side_panel("todo"))
+
+        self._pin_check = QToolButton()
+        self._pin_check.setObjectName("barButton")
+        self._pin_check.setText("Notes only")
+        self._pin_check.setCheckable(True)
         self._pin_check.setCursor(Qt.CursorShape.PointingHandCursor)
         self._pin_check.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._pin_check.setToolTip(
@@ -3014,9 +4177,6 @@ class HistoryWindow(QWidget):
         tabs_bar.setContentsMargins(0, 0, 0, 0)
         tabs_bar.setSpacing(2)
         tabs_bar.addWidget(self._tabs_row, 1)
-        tabs_bar.addWidget(self._dir_tab)
-        tabs_bar.addWidget(self._reuse_tab)
-        tabs_bar.addWidget(self._pin_check)
         tabs_bar.addWidget(self._note_add)
         box.addLayout(tabs_bar)
 
@@ -3025,6 +4185,10 @@ class HistoryWindow(QWidget):
         self._notes_stack.addWidget(self.directory_panel)
         self.reuse_panel = self._build_reuse_panel()
         self._notes_stack.addWidget(self.reuse_panel)
+        self.todo_panel = TodoPanel(clean_todos(self.db.get_setting(TODO_ITEMS_KEY, "")))
+        self.todo_panel.changed.connect(self._todos_changed)
+        self.todo_panel.input.installEventFilter(self)
+        self._notes_stack.addWidget(self.todo_panel)
         box.addWidget(self._notes_stack)
 
         self._panel_hint = hint_label("")
@@ -3064,9 +4228,24 @@ class HistoryWindow(QWidget):
             QListWidget { background:#1b1f27; border:none; outline:none; }
             QListWidget::item { border-bottom:1px solid #232834; }
             QLabel#hint { color:#6f7682; font-size:11px; padding-left:2px; }
-            QLabel#windowDrag { color:#8a909c; font-size:11px; padding:4px 6px;
-                               background:#242a36; border-radius:4px; }
-            QLabel#windowDrag:hover { color:#e8eaed; background:#33405a; }
+            QLabel#windowDrag { color:#c3cad6; font-size:11px; font-weight:600;
+                               padding:3px 8px; border-radius:5px;
+                               border:1px dashed #8a7a3e;
+                               background:qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                   stop:0 #4a4428, stop:1 #3d3820); }
+            QLabel#windowDrag:hover { color:#ffffff; border:1px solid #d9b740;
+                                     background:#5a5130; }
+            QToolButton#barButton { background:#242a36; border:1px solid #3a414f;
+                                    border-radius:4px; padding:2px 10px;
+                                    font-size:11px; color:#b9bfcb; }
+            QToolButton#barButton:hover { border:1px solid #4c8bf5; color:#e8eaed; }
+            QToolButton#barButton:checked { background:#33405a; color:#e8eaed;
+                                            border:1px solid #4c8bf5; }
+            QToolButton#barButton:disabled { color:#5a606b; }
+            QCheckBox#onTopCheck { font-size:11px; color:#b9bfcb; spacing:5px;
+                                   background:transparent; padding:0 2px; }
+            QCheckBox#onTopCheck:hover { color:#e8eaed; }
+            QCheckBox#onTopCheck:disabled { color:#7d838f; }
             QToolButton#notesToggle { background:#2a2f3a; border:1px solid #3a414f;
                                       border-radius:8px; padding:8px 9px;
                                       font-size:12px; color:#b9bfcb; }
@@ -3087,16 +4266,29 @@ class HistoryWindow(QWidget):
             QWidget#noteGrip:hover { background:#4c8bf5; }
             QWidget#rightSectionGrip { background:#2a2f3a; margin:2px 2px; border-radius:1px; }
             QWidget#rightSectionGrip:hover { background:#4c8bf5; }
-            QCheckBox#pinNotepad { spacing:0; }
-            QCheckBox#pinNotepad::indicator { width:13px; height:13px;
-                border:1px solid #3a414f; border-radius:3px; background:#2a2f3a; }
-            QCheckBox#pinNotepad::indicator:hover { border:1px solid #4c8bf5; }
-            QCheckBox#pinNotepad::indicator:checked { background:#4c8bf5;
-                border:1px solid #4c8bf5; }
             QTextEdit#notes { background:#2a2f3a; border:1px solid #3a414f;
                               border-radius:8px; padding:6px; font-size:12px;
                               selection-background-color:#33405a; }
             QTextEdit#notes:focus { border:1px solid #4c8bf5; }
+            QScrollArea#todoScroll { background:transparent; border:none; }
+            QWidget#todoList { background:transparent; }
+            QWidget#todoBody { background:transparent; }
+            QFrame#todoRow { background:#242a35; border:1px solid #2e3440;
+                             border-radius:7px; }
+            QFrame#todoRow:hover { background:#2a303c; border:1px solid #3d4554; }
+            QFrame#todoRow[done="true"] { background:#1f232b; border:1px solid #262b35; }
+            QFrame#todoRow[slot="true"] { background:rgba(95, 184, 95, 18);
+                                          border:1px dashed #5fb85f; }
+            QLabel#todoText { font-size:12px; color:#e8eaed; background:transparent; }
+            QLabel#todoText[done="true"] { color:#6f7682; text-decoration:line-through; }
+            QLabel#todoGrip { color:#4f5663; font-size:13px; background:transparent;
+                              padding:0 1px; }
+            QLabel#todoGrip:hover { color:#c3cad6; }
+            QToolButton#todoDelete { border:none; background:transparent; color:#7d838f;
+                                     font-size:10px; padding:1px 3px; border-radius:4px; }
+            QToolButton#todoDelete:hover { color:#f28b82; background:#3a2a30; }
+            QLineEdit#todoEdit { padding:2px 4px; font-size:12px; border-radius:4px;
+                                 border:1px solid #5fb85f; }
             QMenu { background:#2a2f3a; border:1px solid #3a414f; padding:4px; }
             QMenu::item { padding:6px 22px; border-radius:4px; }
             QMenu::item:selected { background:#33405a; }
@@ -3122,12 +4314,11 @@ class HistoryWindow(QWidget):
 
     def _add_clip_item(self, target, clip):
         item = QListWidgetItem()
-        pm = None
-        if clip["kind"] == "image" and clip["data"] and os.path.exists(clip["data"]):
-            pm = load_thumbnail(clip["data"])
+        image_path = clip["data"] if clip["kind"] == "image" else None
+        pm = load_thumbnail(image_path) if image_path and os.path.exists(image_path) else None
         size = clip_size_bytes(clip)
         item.setData(Qt.ItemDataRole.UserRole, {
-            "id": clip["id"], "kind": clip["kind"],
+            "id": clip["id"], "kind": clip["kind"], "image_path": image_path,
             "primary": clip["preview"] or "",
             "meta": (f'{clip["kind"].capitalize()} · {format_size(size)}'
                      f' · {humanize(clip["created_at"])}'),
@@ -3193,10 +4384,8 @@ class HistoryWindow(QWidget):
         self.clear_reuse_button.clicked.connect(self._clear_reuse)
         search_row.addWidget(self.clear_reuse_button)
         layout.addLayout(search_row)
-        self.reuse_list = QListWidget()
-        self.reuse_list.setItemDelegate(ClipDelegate(self.reuse_list))
+        self.reuse_list = ClipList()
         self.reuse_list.setUniformItemSizes(True)
-        self.reuse_list.setMouseTracking(True)
         self.reuse_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.reuse_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.reuse_list.itemActivated.connect(self._paste_reuse)
@@ -3234,7 +4423,7 @@ class HistoryWindow(QWidget):
 
     def _show_reuse(self, *_):
         self.save_notes()
-        self._dir_open, self._reuse_open = False, True
+        self._dir_open, self._reuse_open, self._todo_open = False, True, False
         self._notes_stack.setCurrentWidget(self.reuse_panel)
         self._remember(DIR_OPEN_KEY, "reuse")
         self._refresh_note_tabs()
@@ -3274,6 +4463,73 @@ class HistoryWindow(QWidget):
         if ids:
             self.paste_requested.emit(ids)
 
+    def _edit_reuse(self, clip_id):
+        clip = self.db.get_one(clip_id)
+        if not clip or clip["kind"] != "text" or clip["reuse_added_at"] is None:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Edit Reuse text")
+        dialog.resize(480, 320)
+        dialog.setStyleSheet("""
+            QDialog { background:#1b1f27; }
+            QPlainTextEdit { background:#2a2f3a; border:1px solid #4c8bf5;
+                border-radius:6px; padding:6px; font-size:13px; }
+            QPushButton { background:#2a2f3a; border:1px solid #465061;
+                border-radius:5px; padding:6px 16px; }
+            QPushButton:default { background:#285bb3; border-color:#4c8bf5; }
+            QPushButton:hover { border-color:#8ab4f8; }
+        """)
+        layout = QVBoxLayout(dialog)
+        editor = QPlainTextEdit()
+        editor.setPlainText(clip["text"])
+        newline = "\r\n" if "\r\n" in clip["text"] else "\n"
+        layout.addWidget(editor)
+        error = QLabel()
+        error.setStyleSheet("color:#f28b82;")
+        error.hide()
+        editor.textChanged.connect(error.hide)
+        layout.addWidget(error)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        save_button = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save_button.setShortcut(QKeySequence.StandardKey.Save)
+        save_button.setToolTip("Save changes to Reuse (Ctrl+S)")
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def save():
+            # Keep non-breaking spaces and the original Windows line endings.
+            text = editor.document().toRawText().replace("\u2029", newline)
+            try:
+                new_id = self.db.edit_reuse_text(clip_id, text)
+            except ValueError as exc:
+                error.setText(str(exc))
+            except sqlite3.Error:
+                logger.exception("Could not save edited Reuse text")
+                error.setText("Could not save this item. Please try again.")
+            else:
+                dialog.accept()
+                self.reload()
+                for row in range(self.reuse_list.count()):
+                    if self.reuse_list.item(row).data(Qt.ItemDataRole.UserRole)["id"] == new_id:
+                        self.reuse_list.setCurrentRow(row)
+                        self.reuse_list.setFocus()
+                        break
+                else:
+                    # The edited text may no longer match the search.
+                    self.reuse_list.clearSelection()
+                    self.reuse_search.setFocus()
+                return
+            error.show()
+            editor.setFocus()
+
+        buttons.accepted.connect(save)
+        editor.setFocus()
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
     def _remove_reuse(self, *_):
         self._set_clip_reuse(self._selected_ids(self.reuse_list), False)
 
@@ -3297,12 +4553,15 @@ class HistoryWindow(QWidget):
             return
         if not item.isSelected():
             self.reuse_list.clearSelection()
+            item.setSelected(True)
             self.reuse_list.setCurrentItem(item)
         ids = self._selected_ids(self.reuse_list)
         suffix = f"  ({len(ids)})" if len(ids) > 1 else ""
         menu = QMenu(self)
         menu.addAction("Paste" + suffix, lambda: self.paste_requested.emit(ids))
         menu.addAction("Copy to clipboard" + suffix, lambda: self.copy_requested.emit(ids))
+        if len(ids) == 1 and item.data(Qt.ItemDataRole.UserRole)["kind"] == "text":
+            menu.addAction("Edit", lambda: self._edit_reuse(ids[0]))
         menu.addSeparator()
         menu.addAction("Remove from Reuse" + suffix, lambda: self._set_clip_reuse(ids, False))
         self._menu_open = True
@@ -3363,10 +4622,68 @@ class HistoryWindow(QWidget):
         layout.addWidget(self.dir_status)
         return panel
 
+    def _show_all(self, *_):
+        """Back to the full view from any mode: clip list beside the notes."""
+        if self._notepad_pinned:
+            self._set_notepad_pinned(False)
+        if not self._notes_open:
+            self._set_notepad_visible(True)
+        if self._side_panel_open():
+            self._switch_note(self._active_note)
+        self._refresh_view_buttons()
+
+    def _side_panel_open(self):
+        """True while DIR, Reuse or To do has the pad instead of a note."""
+        return self._dir_open or self._reuse_open or self._todo_open
+
+    def _refresh_view_buttons(self):
+        """Offer "All" only from a single mode; it has nothing to do in the full view."""
+        if hasattr(self, "_all_button"):
+            self._all_button.setVisible(not (
+                self._notes_open and not self._notepad_pinned
+                and not self._side_panel_open()))
+
+    def _toggle_side_panel(self, which):
+        """Top-bar DIR/Reuse/To do: open that panel, or go back to the note if it's open."""
+        is_open = {"dir": self._dir_open, "reuse": self._reuse_open, "todo": self._todo_open}
+        if not self._notes_open:
+            self._set_notepad_visible(True)
+        elif is_open[which]:
+            self._switch_note(self._active_note)
+            return
+        {"dir": self._show_directories, "reuse": self._show_reuse,
+         "todo": self._show_todo}[which]()
+
+    # ---- the To do tab -------------------------------------------------------
+
+    def _show_todo(self, *_):
+        self.save_notes()
+        self._dir_open, self._reuse_open, self._todo_open = False, False, True
+        self._notes_stack.setCurrentWidget(self.todo_panel)
+        self._remember(DIR_OPEN_KEY, "todo")
+        self._refresh_note_tabs()
+        self.todo_panel.input.setFocus()
+
+    def _todos_changed(self):
+        self._remember(TODO_ITEMS_KEY, json.dumps(self.todo_panel.items()))
+        self._refresh_todo_tab()
+
+    def _refresh_todo_tab(self):
+        """The tab shows how many to-dos are still open."""
+        count = self.todo_panel.open_count()
+        text = f"To do · {count}" if count else "To do"
+        self._todo_tab.setText(text)
+        self._todo_tab.setChecked(self._todo_open)
+        self._todo_tab.setStyleSheet(note_tab_style(TODO_COLOR, self._todo_open))
+        font = QFont(self._todo_tab.font())
+        font.setPixelSize(11)
+        font.setBold(True)  # measured bold, so opening the tab never clips it
+        self._todo_tab.setFixedWidth(max(48, QFontMetrics(font).horizontalAdvance(text) + 16))
+
     def _show_directories(self, *_):
         """Show previously copied folder locations."""
         self.save_notes()
-        self._dir_open, self._reuse_open = True, False
+        self._dir_open, self._reuse_open, self._todo_open = True, False, False
         self._notes_stack.setCurrentWidget(self.directory_panel)
         self._refresh_note_tabs()
         self._remember(DIR_OPEN_KEY, "1")
@@ -3549,7 +4866,7 @@ class HistoryWindow(QWidget):
             self.db.conn.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)", values.items())
         if before == normalized:
             return
-        dir_open, reuse_open = self._dir_open, self._reuse_open
+        side = (self._dir_open, self._reuse_open, self._todo_open)
         arrays = (self._note_ids, self._note_slots, self._note_titles, self._note_colors,
                   self._note_local, self._saved_notes, self._note_tabs, self._note_edits)
         for i in reversed(range(len(self._note_ids))):
@@ -3590,15 +4907,19 @@ class HistoryWindow(QWidget):
             self._note_titles[i], self._note_colors[i] = data["title"], data["color"]
             self._tabs_row.strip.layout().insertWidget(i, self._note_tabs[i])
         self._show_note(ordered.index(active))
-        if dir_open or reuse_open:
-            self._dir_open, self._reuse_open = dir_open, reuse_open
-            self._notes_stack.setCurrentWidget(self.reuse_panel if reuse_open else self.directory_panel)
-            self._remember(DIR_OPEN_KEY, "reuse" if reuse_open else "1")
+        if any(side):  # a sync must not pull DIR/Reuse/To do back to a note
+            self._dir_open, self._reuse_open, self._todo_open = side
+            _, reuse_open, todo_open = side
+            self._notes_stack.setCurrentWidget(
+                self.reuse_panel if reuse_open else
+                self.todo_panel if todo_open else self.directory_panel)
+            self._remember(DIR_OPEN_KEY,
+                           "reuse" if reuse_open else "todo" if todo_open else "1")
             self._refresh_note_tabs()
 
     def _restore_notepad(self):
         """Rebuild the strip the way it was left: same notes, same order, same width."""
-        dir_open = self.db.get_setting(DIR_OPEN_KEY)  # "1" = DIR, "reuse" = Reuse
+        dir_open = self.db.get_setting(DIR_OPEN_KEY)  # "1" = DIR, "reuse", "todo"
         limit = 999 if self.db.get_setting(NOTE_SYNC_STATE_KEY) else NOTE_MAX_COUNT
         for slot in clean_note_order(self.db.get_setting(NOTE_ORDER_KEY, ""), limit):
             self._create_note(slot)
@@ -3618,6 +4939,8 @@ class HistoryWindow(QWidget):
             self._show_directories()
         elif dir_open in ("reuse", "fav"):
             self._show_reuse()
+        elif dir_open == "todo":
+            self._show_todo()
         self._compare_note = self.db.get_setting(COMPARE_NOTE_KEY) or None
         self._refresh_compare()
 
@@ -3679,8 +5002,9 @@ class HistoryWindow(QWidget):
 
     def _refresh_note_tabs(self):
         """Repaint every tab's caption/colour and tint every note's editor."""
+        side = self._side_panel_open()
         for i, tab in enumerate(self._note_tabs):
-            active = i == self._active_note and not (self._dir_open or self._reuse_open)
+            active = i == self._active_note and not side
             caption = clean_note_title(self._note_titles[i], i)
             tab.setCaption(("🔒 " if self._note_local[i] else "") + caption)
             tab.setToolTip(caption + ("\nLocal only · this computer" if self._note_local[i]
@@ -3695,25 +5019,34 @@ class HistoryWindow(QWidget):
         reuse_active = self._reuse_open
         self._note_local_check.blockSignals(True)
         self._note_local_check.setChecked(self._note_local[self._active_note])
-        self._note_local_check.setVisible(not (dir_active or reuse_active))
+        self._note_local_check.setVisible(not side)
+        # DIR, Reuse and To do take the whole pad: no note tabs or note sync line under them.
+        for widget in (self._tabs_row, self._note_add, self._sync_button):
+            widget.setVisible(not side)
         self._note_local_check.blockSignals(False)
         self._dir_tab.setChecked(dir_active)
         self._dir_tab.setStyleSheet(note_tab_style("#2ab5a5", dir_active))
         self._reuse_tab.setChecked(reuse_active)
         self._reuse_tab.setStyleSheet(note_tab_style("#d9a521", reuse_active))
+        self._refresh_todo_tab()
         self._panel_hint.setText("Favourite clipboard items" if reuse_active else
                                  "Folders from clipboard history" if dir_active else
+                                 "Top priority first · drag a row to reorder"
+                                 if self._todo_open else
                                  "Drag tabs to reorder · double-click to rename")
         self._panel_keys.setText("Enter/double-click pastes · Ctrl+C copies · Del removes from Reuse"
                                  if reuse_active else
                                  "Double-click/Ctrl+C copies · Enter opens · right-click for more"
                                  if self._dir_open else
+                                 "Enter adds · Ctrl+Enter on top · right-click for more"
+                                 if self._todo_open else
                                  "Ctrl+T adds · Ctrl+W closes · right-click for more")
+        self._refresh_view_buttons()
 
     def _show_note(self, index):
         """Put note ``index`` on screen, without touching what was saved."""
         index = max(0, min(index, len(self._note_edits) - 1))
-        self._dir_open, self._reuse_open = False, False
+        self._dir_open, self._reuse_open, self._todo_open = False, False, False
         self._remember(DIR_OPEN_KEY, "0")
         self._active_note = index
         self.notes = self._note_edits[index]
@@ -3722,7 +5055,7 @@ class HistoryWindow(QWidget):
         self._tabs_row.keep_visible(self._note_tabs[index])
 
     def _switch_note(self, index):
-        if index == self._active_note and not (self._dir_open or self._reuse_open):
+        if index == self._active_note and not self._side_panel_open():
             return
         self.save_notes()  # flush the note we're leaving before switching away
         self._show_note(index)
@@ -3730,7 +5063,7 @@ class HistoryWindow(QWidget):
         self.notes.setFocus()
 
     def _cycle_note(self, delta):
-        if self._dir_open or self._reuse_open:
+        if self._side_panel_open():
             self._switch_note(0 if delta > 0 else len(self._note_edits) - 1)
             return
         self._switch_note((self._active_note + delta) % len(self._note_edits))
@@ -4050,9 +5383,8 @@ class HistoryWindow(QWidget):
             self._set_notepad_pinned(False)  # nothing to pin once the pad is gone
         self.notepad.setVisible(visible)
         self.notes_toggle.blockSignals(True)
-        self.notes_toggle.setChecked(visible)
+        self.notes_toggle.setChecked(not visible)  # "Clips only" is lit with the pad hidden
         self.notes_toggle.blockSignals(False)
-        self.notes_toggle.setText("Notes ‹" if visible else "Notes ›")
 
         if not self._notepad_pinned:
             self.layout().activate()  # drop the hidden pad from the minimum width
@@ -4060,6 +5392,7 @@ class HistoryWindow(QWidget):
             if self.isVisible():  # a wider window must not spill off the screen edge
                 self._place_near(self.pos())
         self._remember(NOTE_OPEN_KEY, "1" if visible else "0")
+        self._refresh_view_buttons()
 
     def _toggle_notepad(self, *_):
         visible = not self._notes_open
@@ -4068,11 +5401,12 @@ class HistoryWindow(QWidget):
 
     def _right_panel_focus(self):
         return (self.reuse_search if self._reuse_open else
-                self.dir_search if self._dir_open else self.notes)
+                self.dir_search if self._dir_open else
+                self.todo_panel.input if self._todo_open else self.notes)
 
     def _set_notepad_pinned(self, pinned):
-        """Notepad-only mode: hide the clip list and stay up when the popup
-        loses focus, so the pad behaves like a small always-on-top notepad."""
+        """Notepad-only mode: hide the clip list, so the pad behaves like a
+        small always-on-top notepad (it stays up whatever "On top" says)."""
         pinned = bool(pinned)
         self._notepad_pinned = pinned
         self._pin_check.blockSignals(True)
@@ -4082,7 +5416,6 @@ class HistoryWindow(QWidget):
         if pinned and not self._notes_open:
             self._set_notepad_visible(True)
         self.history_panel.setVisible(not pinned)
-        self.notes_toggle.setEnabled(not pinned)
         self._note_grip.setToolTip(
             "Drag to resize the notepad  (double-click to reset)" if pinned else
             "Drag to adjust space between clipboard and notes  (double-click to reset)")
@@ -4097,6 +5430,44 @@ class HistoryWindow(QWidget):
         if self.isVisible():
             self._place_near(self.pos())
         self._remember(NOTE_PINNED_KEY, "1" if pinned else "0")
+        self._refresh_view_buttons()
+        self._refresh_on_top_check()
+
+    # ---- staying up while other apps are used ---------------------------------
+
+    def stays_up(self):
+        """True when the window stays on screen while another app is in use."""
+        return self._stay_on_top or self._notepad_pinned
+
+    def _set_stay_on_top(self, on, remember=True):
+        """The "On top" box: ticked, the window stays up over other apps;
+        unticked, it closes like a popup as soon as something else is clicked."""
+        self._stay_on_top = bool(on)
+        if remember:
+            self._remember(STAY_ON_TOP_KEY, "1" if self._stay_on_top else "0")
+        self._refresh_on_top_check()
+
+    def _refresh_on_top_check(self):
+        """Notes only always stays up, so there the box shows ticked and locked."""
+        check = self._on_top_check
+        check.blockSignals(True)
+        check.setChecked(self.stays_up())
+        check.blockSignals(False)
+        check.setEnabled(not self._notepad_pinned)
+        check.setToolTip(
+            "Notes only always stays on top" if self._notepad_pinned else
+            "Ticked: stay on top while you use other apps\n"
+            "Unticked: close when you click anywhere else")
+
+    def _hide_if_left(self):
+        """Close the popup once focus has really gone to another app, not to
+        one of PyClip's own menus or dialogs."""
+        if (self.isVisible() and not self.isActiveWindow() and not self.stays_up()
+                and not self._menu_open and not self._ignore_deactivate
+                and QApplication.activeWindow() is None
+                and QApplication.activePopupWidget() is None
+                and QApplication.activeModalWidget() is None):
+            self.hide()
 
     def _note_timer_start(self):
         self._note_timer.start()
@@ -4413,7 +5784,7 @@ class HistoryWindow(QWidget):
     def _remember(self, key, value):
         try:
             self.db.set_setting(key, value)
-            if hasattr(self, "note_sync") and (key == NOTE_ORDER_KEY or any(
+            if hasattr(self, "note_sync") and (key in (NOTE_ORDER_KEY, TODO_ITEMS_KEY) or any(
                     key == base or key.startswith(base + "_")
                     for base in (NOTE_TEXT_KEY, NOTE_TITLE_KEY, NOTE_COLOR_KEY))):
                 self.note_sync.changed()
@@ -4438,16 +5809,39 @@ class HistoryWindow(QWidget):
         y = min(max(pos.y(), geo.top()), max(geo.top(), geo.bottom() - self.height()))
         self.move(x, y)
 
+    def _track_paste_target(self):
+        hwnd = foreign_foreground_window()
+        if hwnd:
+            self.prev_hwnd = hwnd
+
+    def _visible_tick(self):
+        """Every 300 ms while the window is up."""
+        self._track_paste_target()
+        # Safety net for click-outside-to-close: the deactivate event is skipped
+        # while one of our menus is up (or just after showing), and if focus
+        # left during that moment nothing would look again. Only once the window
+        # has had focus, so a popup that failed to grab focus isn't snatched away.
+        if self._was_active:
+            self._hide_if_left()
+
+    def toggle_popup(self):
+        """Hotkey: close the window if it's the one in use, otherwise bring it up."""
+        if self.isVisible() and self.isActiveWindow():
+            self.hide()
+        else:
+            self.show_popup()
+
     def show_popup(self):
-        # Repeated hotkey presses while open must not replace the paste target
-        # with PyClip's own native window handle.
-        if not self.isVisible():
-            self.prev_hwnd = get_foreground_window()
-        self.search.blockSignals(True)
-        self.search.clear()
-        self.search.blockSignals(False)
-        self.reload()
-        self._place_near(self.pos() if self._notepad_pinned else QCursor.pos())
+        # Only another app can be the paste target, never PyClip's own window.
+        already_open = self.isVisible()
+        self.prev_hwnd = foreign_foreground_window() or self.prev_hwnd
+        self._target_timer.start()
+        if not already_open:  # a window that stayed up keeps its search and place
+            self.search.blockSignals(True)
+            self.search.clear()
+            self.search.blockSignals(False)
+            self.reload()
+            self._place_near(self.pos() if self._notepad_pinned else QCursor.pos())
 
         self._ignore_deactivate = True
         self.show()
@@ -4455,7 +5849,7 @@ class HistoryWindow(QWidget):
         force_foreground(int(self.winId()))
         self.activateWindow()
         (self._right_panel_focus()
-         if self._notes_open and (self._dir_open or self._reuse_open or self._notepad_pinned)
+         if self._notes_open and (self._side_panel_open() or self._notepad_pinned)
          else self.search).setFocus()
         QTimer.singleShot(250, lambda: setattr(self, "_ignore_deactivate", False))
 
@@ -4514,6 +5908,7 @@ class HistoryWindow(QWidget):
                        for row in self.list.selectedItems())
         menu.addAction(("Remove from Reuse" if in_reuse else "Add to Reuse") + suffix,
                        lambda: self._set_clip_reuse(ids, not in_reuse))
+        menu.addAction("Open in Notepad++" + suffix, lambda: self._open_in_notepadpp(ids))
         if n == 1:
             data = item.data(Qt.ItemDataRole.UserRole) or {}
             menu.addAction("Unpin" if data.get("pinned") else "Pin",
@@ -4522,6 +5917,32 @@ class HistoryWindow(QWidget):
         menu.addAction("Delete" + suffix, lambda: self._delete_ids(ids))
         try:
             menu.exec(self.list.mapToGlobal(pos))
+        finally:
+            self._menu_open = False
+
+    def _open_in_notepadpp(self, ids):
+        """Open the selected clips in Notepad++, together in one tab."""
+        problem = None
+        exe = find_notepadpp()
+        if not exe:
+            problem = "Notepad++ could not be found on this PC."
+        else:
+            try:
+                paths = notepadpp_paths_for_clips([self.db.get_one(i) for i in ids])
+                if not paths:
+                    problem = "Nothing to open: images can't be shown in Notepad++."
+                else:
+                    subprocess.Popen([exe, *paths], close_fds=True,
+                                     creationflags=getattr(subprocess, "DETACHED_PROCESS", 0))
+                    if not self.stays_up():
+                        self.hide()
+                    return
+            except Exception as exc:
+                logger.exception("Could not open clips in Notepad++")
+                problem = f"Could not open the selection in Notepad++.\n\n{exc}"
+        self._menu_open = True
+        try:
+            QMessageBox.warning(self, "Open in Notepad++", problem)
         finally:
             self._menu_open = False
 
@@ -4534,7 +5955,7 @@ class HistoryWindow(QWidget):
         if (event.type() == QEvent.Type.KeyPress
                 and obj in (self.search, self.list, self.dir_search, self.dir_list,
                             self.reuse_search, self.reuse_list,
-                            *self._note_edits)):
+                            self.todo_panel.input, *self._note_edits)):
             key = event.key()
             ctrl = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
 
@@ -4545,6 +5966,18 @@ class HistoryWindow(QWidget):
             if ctrl and key == Qt.Key.Key_N:
                 self._toggle_notepad()
                 return True
+
+            if obj is self.todo_panel.input:
+                shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                if ctrl and key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+                    self._cycle_note(-1 if shift else 1)
+                    return True
+                if ctrl and key == Qt.Key.Key_T:
+                    self._add_note()
+                    return True
+                if ctrl and key == Qt.Key.Key_W:
+                    return True  # To do is a permanent tab.
+                return super().eventFilter(obj, event)
 
             if obj in (self.reuse_search, self.reuse_list):
                 shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
@@ -4673,13 +6106,21 @@ class HistoryWindow(QWidget):
         target.setCurrentRow(row)
 
     def event(self, e):
-        if (e.type() == QEvent.Type.WindowDeactivate
-                and not self._menu_open and not self._ignore_deactivate
-                and not self._notepad_pinned):
-            self.hide()
+        # With "On top" ticked (or in Notes only) the window stays up when
+        # another app takes focus, and Esc, the hotkey or the tray closes it.
+        # Unticked, clicking anywhere else closes it like a popup.
+        if e.type() == QEvent.Type.WindowActivate:
+            self._was_active = True
+        elif e.type() == QEvent.Type.WindowDeactivate:
+            self._track_paste_target()
+            if not self.stays_up() and not self._menu_open and not self._ignore_deactivate:
+                # A beat later, so a menu or dialog of our own can claim focus first.
+                QTimer.singleShot(80, self._hide_if_left)
         return super().event(e)
 
     def hideEvent(self, event):
+        self._target_timer.stop()
+        self._was_active = False
         self.save_notes()  # never let a debounce timer outlive the popup
         if self.dir_search.text():
             # The folder filter lasts only as long as the popup is on screen;
@@ -4735,6 +6176,95 @@ def combine_clips(clips):
     if parts:
         return ("text", "\n".join(parts))
     return ("single", clips[0])  # all images -> just the first
+
+
+# =============================================================================
+#  Opening clips in Notepad++
+# =============================================================================
+
+NOTEPADPP_TEMP_DIR = os.path.join(tempfile.gettempdir(), "PyClip", "Notepad++")
+NOTEPADPP_TEMP_MAX_AGE = 7 * 24 * 3600   # old exported clips are swept after a week
+
+
+def find_notepadpp():
+    """Path to notepad++.exe, or None when it isn't installed."""
+    candidates = []
+    for root, sub in ((winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Notepad++"),
+                      (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Notepad++"),
+                      (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Notepad++")):
+        try:
+            with winreg.OpenKey(root, sub) as key:
+                folder = winreg.QueryValueEx(key, "")[0]
+            candidates.append(os.path.join(folder, "notepad++.exe"))
+        except OSError:
+            pass
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+                                      r"\App Paths\notepad++.exe") as key:
+                candidates.append(winreg.QueryValueEx(key, "")[0])
+        except OSError:
+            pass
+    for env in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA"):
+        base = os.environ.get(env)
+        if base:
+            candidates.append(os.path.join(base, "Notepad++", "notepad++.exe"))
+            candidates.append(os.path.join(base, "Programs", "Notepad++", "notepad++.exe"))
+    found = shutil.which("notepad++")
+    if found:
+        candidates.append(found)
+    for path in candidates:
+        path = (path or "").strip().strip('"')
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def _sweep_notepadpp_temp():
+    try:
+        now = time.time()
+        for name in os.listdir(NOTEPADPP_TEMP_DIR):
+            path = os.path.join(NOTEPADPP_TEMP_DIR, name)
+            if os.path.isfile(path) and now - os.path.getmtime(path) > NOTEPADPP_TEMP_MAX_AGE:
+                os.remove(path)
+    except OSError:
+        pass
+
+
+def notepadpp_paths_for_clips(clips):
+    """The one file Notepad++ should open for these clips (a list, or empty).
+
+    The whole selection goes into a single UTF-8 temp file, so it opens as one
+    tab: text clips one after another in list order, file clips as their paths
+    (the same as Copy does for a mixed selection). Images are skipped.
+    """
+    clips = [c for c in clips if c and c["kind"] in ("text", "files")]
+    parts = []
+    for clip in clips:
+        if clip["kind"] == "text":
+            parts.append(clip["text"] or "")
+        elif clip["kind"] == "files":
+            parts += _clip_paths(clip)
+    if not parts:
+        return []
+    eol = "\r\n" if any("\r\n" in p for p in parts) else "\n"
+    text = eol.join(parts)
+
+    first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    snippet = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", first)
+    snippet = re.sub(r"\s+", " ", snippet).strip()[:40].rstrip(" .")
+    if len(clips) == 1:
+        name = f"PyClip {clips[0]['id']}"
+    else:
+        name = f"PyClip {len(clips)} clips {time.strftime('%H%M%S')}"
+    name += (f" - {snippet}" if snippet else "") + ".txt"
+
+    os.makedirs(NOTEPADPP_TEMP_DIR, exist_ok=True)
+    _sweep_notepadpp_temp()
+    path = os.path.join(NOTEPADPP_TEMP_DIR, name)
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        fh.write(text)
+    return [path]
 
 
 # =============================================================================
@@ -4869,27 +6399,20 @@ def main():
         if not set_clipboard_for_ids(ids):
             return
         hwnd = window.prev_hwnd
-        window.hide()
-        if hwnd:
+        if not window.stays_up():
+            window.hide()  # a popup closes on paste; "On top" keeps it up
+        if hwnd:  # focus goes back to the target
             force_foreground(hwnd)
             QTimer.singleShot(PASTE_DELAY_MS, send_paste)
 
     def do_copy(ids):
         if ids:
             set_clipboard_for_ids(ids)
-        window.hide()
 
     window.paste_requested.connect(do_paste)
     window.copy_requested.connect(do_copy)
-
-    def copy_directory_path(path):
-        monitor.set_internal(True)
-        try:
-            QApplication.clipboard().setText(path)
-        finally:
-            monitor.set_internal(False)
-
-    window.directory_copy_requested.connect(copy_directory_path)
+    window.directory_copy_requested.connect(monitor.copy_text)
+    window.todo_panel.copy_requested.connect(monitor.copy_text)
 
     tray = QSystemTrayIcon(icon)
     tray.setToolTip("PyClip - Clipboard Manager  (Ctrl+Shift+Alt+V)")
@@ -4940,7 +6463,7 @@ def main():
     tray.show()
 
     hotkey = GlobalHotkey(MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, ord("V"))
-    hotkey.activated.connect(window.show_popup)
+    hotkey.activated.connect(window.toggle_popup)
 
     cleaned_up = False
 
